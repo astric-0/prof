@@ -132,6 +132,8 @@ export interface TurnDonePayload {
   savedLesson?: Lesson;
   tokensUsed: number;
   durationSec: number;
+  engineMode?: 'acp' | 'one-shot' | string;
+  warning?: string;
   error?: string;
   stopped?: boolean;
 }

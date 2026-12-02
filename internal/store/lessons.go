@@ -16,10 +16,12 @@ var reviewLadder = []int{1, 3, 7, 16, 35, 90, 180}
 
 // GradeRecord records a single spaced-repetition grading event.
 type GradeRecord struct {
-	Date    string `json:"date"`
-	Quality string `json:"quality"` // "again" | "good" | "easy"
-	Score   int    `json:"score,omitempty"`
-	Of      int    `json:"of,omitempty"`
+	Date       string `json:"date"`
+	Quality    string `json:"quality"` // "again" | "good" | "easy"
+	Score      int    `json:"score,omitempty"`
+	Of         int    `json:"of,omitempty"`
+	Source     string `json:"source,omitempty"`
+	StepBefore int    `json:"stepBefore,omitempty"`
 }
 
 // Review tracks spaced-repetition state for one lesson slug in reviews.json.
@@ -323,7 +325,8 @@ func AutoQuality(score, of int) string {
 }
 
 // Grade advances or resets a lesson's spaced-repetition schedule and rebuilds INDEX.md.
-func (l *LessonStore) Grade(slug, quality string, score, of int) (Review, error) {
+// Grading from the same non-empty source (review session ID) replaces that session's previous grade instead of stacking.
+func (l *LessonStore) Grade(slug, quality string, score, of int, source string) (Review, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -332,6 +335,12 @@ func (l *LessonStore) Grade(slug, quality string, score, of int) (Review, error)
 	}
 
 	rev := l.reviews[slug]
+	if n := len(rev.History); n > 0 && source != "" && rev.History[n-1].Source == source {
+		rev.Step = rev.History[n-1].StepBefore
+		rev.History = rev.History[:n-1]
+	}
+	before := rev.Step
+
 	switch strings.ToLower(strings.TrimSpace(quality)) {
 	case "easy":
 		rev.Step += 2
@@ -351,10 +360,12 @@ func (l *LessonStore) Grade(slug, quality string, score, of int) (Review, error)
 
 	rev.Next = l.nowFn().AddDate(0, 0, reviewLadder[rev.Step]).Format("2006-01-02")
 	rev.History = append(rev.History, GradeRecord{
-		Date:    l.todayStr(),
-		Quality: quality,
-		Score:   score,
-		Of:      of,
+		Date:       l.todayStr(),
+		Quality:    quality,
+		Score:      score,
+		Of:         of,
+		Source:     source,
+		StepBefore: before,
 	})
 	l.reviews[slug] = rev
 

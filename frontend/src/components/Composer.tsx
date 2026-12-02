@@ -12,6 +12,7 @@ interface ComposerProps {
   onExplainClipboard: () => Promise<string>;
   onStop: () => void;
   busy: boolean;
+  engineMode?: string;
   lastStats?: string;
 }
 
@@ -27,6 +28,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onExplainClipboard,
   onStop,
   busy,
+  engineMode,
   lastStats,
 }) => {
   const [text, setText] = useState('');
@@ -179,6 +181,13 @@ export const Composer: React.FC<ComposerProps> = ({
         <span className="flex items-center gap-1.5">
           <span className={`w-1.5 h-1.5 rounded-full ${busy ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`} />
           {busy ? 'Prof is streaming...' : asideMode ? 'Aside mode — opens a forked tab' : 'Ready — ask away'}
+          {engineMode === 'one-shot' ? (
+            <span className="px-1 rounded text-[9px]" style={{ color: '#f59e0b', background: 'rgba(217,119,6,0.14)' }}>
+              ⚠ one-shot (guard off)
+            </span>
+          ) : engineMode === 'acp' ? (
+            <span className="opacity-70">· ACP</span>
+          ) : null}
         </span>
         {lastStats && <span>{lastStats}</span>}
       </div>

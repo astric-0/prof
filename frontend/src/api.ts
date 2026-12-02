@@ -25,8 +25,8 @@ export const api = {
     getApp().ArchiveSession(id, archived),
   listLessons: (): Promise<Lesson[]> => getApp().ListLessons(),
   readLesson: (slug: string): Promise<string> => getApp().ReadLesson(slug),
-  gradeLesson: (slug: string, quality: string, score: number, of: number): Promise<Review> =>
-    getApp().GradeLesson(slug, quality, score, of),
+  gradeLesson: (slug: string, quality: string, score: number, of: number, sessionId: string): Promise<Review> =>
+    getApp().GradeLesson(slug, quality, score, of, sessionId),
   reviewLesson: (slug: string): Promise<AskAck> => getApp().ReviewLesson(slug),
   resumeLesson: (slug: string): Promise<AskAck> => getApp().ResumeLesson(slug),
   openLessonsFolder: (): Promise<void> => getApp().OpenLessonsFolder(),

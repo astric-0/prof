@@ -122,7 +122,7 @@ func TestLessonSlugGuardAndReviewLadder(t *testing.T) {
 	}
 
 	// Review ladder: easy jumps +2 -> ladder[2] = 7 days.
-	rev, err := ls.Grade(l1.Slug, "easy", 3, 3)
+	rev, err := ls.Grade(l1.Slug, "easy", 3, 3, "rev-1")
 	if err != nil {
 		t.Fatalf("Grade easy failed: %v", err)
 	}
@@ -130,8 +130,17 @@ func TestLessonSlugGuardAndReviewLadder(t *testing.T) {
 		t.Fatalf("unexpected easy review: %+v", rev)
 	}
 
-	// Again resets to step 0 -> +1 day.
-	rev, err = ls.Grade(l1.Slug, "again", 0, 3)
+	// Override from the same review session replaces instead of stacking (+1 from step 0, not +1 from step 2).
+	rev, err = ls.Grade(l1.Slug, "good", 3, 3, "rev-1")
+	if err != nil {
+		t.Fatalf("Grade override failed: %v", err)
+	}
+	if rev.Step != 1 || rev.Next != "2026-12-04" || len(rev.History) != 1 {
+		t.Fatalf("expected idempotent override to step 1 with 1 history entry, got: %+v", rev)
+	}
+
+	// Again from a different review session resets to step 0 -> +1 day.
+	rev, err = ls.Grade(l1.Slug, "again", 0, 3, "rev-2")
 	if err != nil {
 		t.Fatalf("Grade again failed: %v", err)
 	}

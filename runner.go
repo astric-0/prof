@@ -39,8 +39,44 @@ type TurnDonePayload struct {
 	SavedLesson   *store.Lesson  `json:"savedLesson,omitempty"`
 	TokensUsed    int            `json:"tokensUsed"`
 	DurationSec   float64        `json:"durationSec"`
+	EngineMode    string         `json:"engineMode,omitempty"` // "acp" | "one-shot"
+	Warning       string         `json:"warning,omitempty"`
 	Error         string         `json:"error,omitempty"`
 	Stopped       bool           `json:"stopped,omitempty"`
+}
+
+// eventQueue is an unbounded per-turn FIFO with a coalescing 1-slot doorbell so
+// the ACP read loop never blocks and chunks are never dropped.
+type eventQueue struct {
+	mu     sync.Mutex
+	items  []ai.Event
+	notify chan struct{}
+}
+
+func newEventQueue() *eventQueue {
+	return &eventQueue{notify: make(chan struct{}, 1)}
+}
+
+func (q *eventQueue) push(ev ai.Event) {
+	q.mu.Lock()
+	q.items = append(q.items, ev)
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default: // doorbell already ringing; item is safely queued
+	}
+}
+
+func (q *eventQueue) drain() []ai.Event {
+	q.mu.Lock()
+	if len(q.items) == 0 {
+		q.mu.Unlock()
+		return nil
+	}
+	out := q.items
+	q.items = nil
+	q.mu.Unlock()
+	return out
 }
 
 type sessionRunner struct {
@@ -51,7 +87,7 @@ type sessionRunner struct {
 	queue     []queuedTurn
 	busy      bool
 	cancel    context.CancelFunc
-	activeCh  chan ai.Event
+	activeQ   *eventQueue
 	stoppedID bool
 }
 
@@ -90,13 +126,10 @@ func (r *sessionRunner) stop() {
 
 func (r *sessionRunner) pushEvent(ev ai.Event) {
 	r.mu.Lock()
-	ch := r.activeCh
+	q := r.activeQ
 	r.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- ev:
-		default:
-		}
+	if q != nil {
+		q.push(ev)
 	}
 }
 
@@ -106,7 +139,7 @@ func (r *sessionRunner) loop() {
 		if len(r.queue) == 0 {
 			r.busy = false
 			r.cancel = nil
-			r.activeCh = nil
+			r.activeQ = nil
 			r.mu.Unlock()
 			return
 		}
@@ -114,19 +147,18 @@ func (r *sessionRunner) loop() {
 		r.queue = r.queue[1:]
 		r.stoppedID = false
 		ctx, cancel := context.WithCancel(r.app.rootCtx())
-		evCh := make(chan ai.Event, 256)
+		q := newEventQueue()
 		r.cancel = cancel
-		r.activeCh = evCh
+		r.activeQ = q
 		r.mu.Unlock()
 
-		r.app.executeTurn(ctx, r, t, evCh)
+		r.app.executeTurn(ctx, r, t, q)
 
 		cancel()
 		r.mu.Lock()
 		r.cancel = nil
-		r.activeCh = nil
+		r.activeQ = nil
 		r.mu.Unlock()
-		close(evCh)
 	}
 }
 
@@ -136,21 +168,27 @@ func (r *sessionRunner) wasStopped() bool {
 	return r.stoppedID
 }
 
-// streamAggregator batches chunk/thought deltas every ~60ms for smooth WebView updates
-// while accumulating the complete raw response for authoritative Go parsing on completion.
+// collectStreamEvents batches chunk/thought deltas every ~60ms for smooth WebView updates
+// while accumulating the complete raw response losslessly for authoritative Go parsing.
 func (a *App) collectStreamEvents(
 	ctx context.Context,
 	sessionID, asstID string,
-	evCh <-chan ai.Event,
-	done <-chan struct{},
+	q *eventQueue,
+	promptDone <-chan struct{},
 ) (rawBody string, thought string, tools []store.ToolChip, tokensUsed int) {
 	var bodyBuf, thoughtBuf strings.Builder
 	var pendingBody, pendingThought strings.Builder
 	toolMap := make(map[string]int)
 
+	emit := func(payload StreamEventPayload) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "prof:event", payload)
+		}
+	}
+
 	flush := func() {
-		if pendingBody.Len() > 0 && a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "prof:event", StreamEventPayload{
+		if pendingBody.Len() > 0 {
+			emit(StreamEventPayload{
 				SessionID: sessionID,
 				MessageID: asstID,
 				Kind:      string(ai.EvChunk),
@@ -158,8 +196,8 @@ func (a *App) collectStreamEvents(
 			})
 			pendingBody.Reset()
 		}
-		if pendingThought.Len() > 0 && a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "prof:event", StreamEventPayload{
+		if pendingThought.Len() > 0 {
+			emit(StreamEventPayload{
 				SessionID: sessionID,
 				MessageID: asstID,
 				Kind:      string(ai.EvThought),
@@ -169,110 +207,87 @@ func (a *App) collectStreamEvents(
 		}
 	}
 
+	handle := func(ev ai.Event) {
+		switch ev.Kind {
+		case ai.EvChunk:
+			bodyBuf.WriteString(ev.Text)
+			pendingBody.WriteString(ev.Text)
+		case ai.EvThought:
+			thoughtBuf.WriteString(ev.Text)
+			pendingThought.WriteString(ev.Text)
+		case ai.EvTool:
+			flush()
+			if ev.Tool == nil {
+				return
+			}
+			chip := store.ToolChip{
+				ID:      ev.Tool.ID,
+				Title:   ev.Tool.Title,
+				Kind:    ev.Tool.Kind,
+				Status:  ev.Tool.Status,
+				Verdict: ev.Tool.Verdict,
+			}
+			if idx, ok := toolMap[chip.ID]; ok && chip.ID != "" {
+				if chip.Title == "" {
+					chip.Title = tools[idx].Title
+				}
+				if chip.Kind == "" {
+					chip.Kind = tools[idx].Kind
+				}
+				if chip.Verdict == "" {
+					chip.Verdict = tools[idx].Verdict
+				}
+				tools[idx] = chip
+			} else {
+				if chip.ID != "" {
+					toolMap[chip.ID] = len(tools)
+				}
+				tools = append(tools, chip)
+			}
+			emit(StreamEventPayload{
+				SessionID: sessionID,
+				MessageID: asstID,
+				Kind:      string(ai.EvTool),
+				Tool:      ev.Tool,
+			})
+		case ai.EvUsage:
+			if ev.Used > 0 {
+				tokensUsed = ev.Used
+			}
+			emit(StreamEventPayload{
+				SessionID:   sessionID,
+				MessageID:   asstID,
+				Kind:        string(ai.EvUsage),
+				TokensUsed:  ev.Used,
+				ContextSize: ev.Size,
+			})
+		}
+	}
+
 	ticker := time.NewTicker(60 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case ev, ok := <-evCh:
-			if !ok {
-				flush()
-				return bodyBuf.String(), thoughtBuf.String(), tools, tokensUsed
-			}
-			switch ev.Kind {
-			case ai.EvChunk:
-				bodyBuf.WriteString(ev.Text)
-				pendingBody.WriteString(ev.Text)
-			case ai.EvThought:
-				thoughtBuf.WriteString(ev.Text)
-				pendingThought.WriteString(ev.Text)
-			case ai.EvTool:
-				flush()
-				if ev.Tool != nil {
-					chip := store.ToolChip{
-						ID:      ev.Tool.ID,
-						Title:   ev.Tool.Title,
-						Kind:    ev.Tool.Kind,
-						Status:  ev.Tool.Status,
-						Verdict: ev.Tool.Verdict,
-					}
-					if idx, ok := toolMap[chip.ID]; ok && chip.ID != "" {
-						if chip.Title == "" {
-							chip.Title = tools[idx].Title
-						}
-						if chip.Kind == "" {
-							chip.Kind = tools[idx].Kind
-						}
-						if chip.Verdict == "" {
-							chip.Verdict = tools[idx].Verdict
-						}
-						tools[idx] = chip
-					} else {
-						toolMap[chip.ID] = len(tools)
-						tools = append(tools, chip)
-					}
-					if a.ctx != nil {
-						runtime.EventsEmit(a.ctx, "prof:event", StreamEventPayload{
-							SessionID: sessionID,
-							MessageID: asstID,
-							Kind:      string(ai.EvTool),
-							Tool:      ev.Tool,
-						})
-					}
-				}
-			case ai.EvUsage:
-				if ev.Used > 0 {
-					tokensUsed = ev.Used
-				}
-				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "prof:event", StreamEventPayload{
-						SessionID:   sessionID,
-						MessageID:   asstID,
-						Kind:        string(ai.EvUsage),
-						TokensUsed:  ev.Used,
-						ContextSize: ev.Size,
-					})
-				}
+		case <-q.notify:
+			for _, ev := range q.drain() {
+				handle(ev)
 			}
 		case <-ticker.C:
 			flush()
-		case <-done:
-			// Drain remaining buffered events before returning.
-			for {
-				select {
-				case ev, ok := <-evCh:
-					if !ok {
-						flush()
-						return bodyBuf.String(), thoughtBuf.String(), tools, tokensUsed
-					}
-					switch ev.Kind {
-					case ai.EvChunk:
-						bodyBuf.WriteString(ev.Text)
-						pendingBody.WriteString(ev.Text)
-					case ai.EvThought:
-						thoughtBuf.WriteString(ev.Text)
-						pendingThought.WriteString(ev.Text)
-					case ai.EvTool:
-						if ev.Tool != nil {
-							tools = append(tools, store.ToolChip{
-								ID:      ev.Tool.ID,
-								Title:   ev.Tool.Title,
-								Kind:    ev.Tool.Kind,
-								Status:  ev.Tool.Status,
-								Verdict: ev.Tool.Verdict,
-							})
-						}
-					case ai.EvUsage:
-						if ev.Used > 0 {
-							tokensUsed = ev.Used
-						}
-					}
-				default:
-					flush()
-					return bodyBuf.String(), thoughtBuf.String(), tools, tokensUsed
-				}
+		case <-promptDone:
+			// Complete-drain invariant: the backend writes every session/update for a turn
+			// before the session/prompt response on the same stdout, and readLoop pushes to q
+			// synchronously in line order—so every turn event is already in q when promptDone closes.
+			for _, ev := range q.drain() {
+				handle(ev)
 			}
+			flush()
+			return bodyBuf.String(), thoughtBuf.String(), tools, tokensUsed
 		case <-ctx.Done():
+			for _, ev := range q.drain() {
+				handle(ev)
+			}
 			flush()
 			return bodyBuf.String(), thoughtBuf.String(), tools, tokensUsed
 		}

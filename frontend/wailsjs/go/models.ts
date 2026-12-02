@@ -119,6 +119,8 @@ export namespace store {
 	    quality: string;
 	    score?: number;
 	    of?: number;
+	    source?: string;
+	    stepBefore?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new GradeRecord(source);
@@ -130,6 +132,8 @@ export namespace store {
 	        this.quality = source["quality"];
 	        this.score = source["score"];
 	        this.of = source["of"];
+	        this.source = source["source"];
+	        this.stepBefore = source["stepBefore"];
 	    }
 	}
 	export class Lesson {

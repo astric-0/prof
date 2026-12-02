@@ -44,6 +44,7 @@ type ModelInfo struct {
 // Engine abstracts the AI backend transport (ACP, streaming CLI, or one-shot CLI).
 type Engine interface {
 	Start(ctx context.Context) error
+	IsLive(threadID string) bool
 	NewThread(ctx context.Context, cwd string) (threadID string, models []ModelInfo, err error)
 	LoadThread(ctx context.Context, threadID, cwd string) error
 	Configure(ctx context.Context, threadID, model, effort string) error

@@ -28,16 +28,17 @@ type AgyResult struct {
 	} `json:"usage"`
 }
 
-// AgyOneShot implements Engine by spawning `agy --output-format json` per turn.
+// AgyOneShot implements Engine by spawning `agy --output-format json --sandbox --mode plan` per turn.
 type AgyOneShot struct {
 	cwd    string
 	logger *logs.Logger
 
-	mu      sync.Mutex
-	onEvent func(Event)
-	models  map[string]string // threadID -> model
-	efforts map[string]string // threadID -> effort
-	cancels map[string]context.CancelFunc
+	mu       sync.Mutex
+	onEvent  func(Event)
+	models   map[string]string // threadID -> model
+	efforts  map[string]string // threadID -> effort
+	lastConv map[string]string // threadID -> real backend conversation_id
+	cancels  map[string]context.CancelFunc
 }
 
 // NewAgyOneShot creates a one-shot Engine running inside cwd.
@@ -46,15 +47,19 @@ func NewAgyOneShot(cwd string, logger *logs.Logger) *AgyOneShot {
 		cwd = EnsurePlaygroundDir()
 	}
 	return &AgyOneShot{
-		cwd:     cwd,
-		logger:  logger,
-		models:  make(map[string]string),
-		efforts: make(map[string]string),
-		cancels: make(map[string]context.CancelFunc),
+		cwd:      cwd,
+		logger:   logger,
+		models:   make(map[string]string),
+		efforts:  make(map[string]string),
+		lastConv: make(map[string]string),
+		cancels:  make(map[string]context.CancelFunc),
 	}
 }
 
 func (a *AgyOneShot) Start(ctx context.Context) error { return nil }
+
+// IsLive is always true for one-shot invocations because each turn resumes by --conversation ID.
+func (a *AgyOneShot) IsLive(threadID string) bool { return true }
 
 func (a *AgyOneShot) NewThread(ctx context.Context, cwd string) (string, []ModelInfo, error) {
 	return fmt.Sprintf("oneshot-%d", time.Now().UnixNano()), ListModels(ctx), nil
@@ -70,6 +75,13 @@ func (a *AgyOneShot) Configure(ctx context.Context, threadID, model, effort stri
 	a.efforts[threadID] = effort
 	a.mu.Unlock()
 	return nil
+}
+
+// LastConversationID returns the real agy conversation ID produced by the last Prompt on threadID.
+func (a *AgyOneShot) LastConversationID(threadID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastConv[threadID]
 }
 
 func (a *AgyOneShot) OnEvent(fn func(Event)) {
@@ -118,15 +130,20 @@ func (a *AgyOneShot) Prompt(ctx context.Context, threadID, text string) (string,
 	if err != nil {
 		return "", err
 	}
+
+	a.mu.Lock()
+	a.lastConv[threadID] = res.ConversationID
+	a.mu.Unlock()
+
 	if cb != nil {
 		if res.Response != "" {
-			cb(Event{Kind: EvChunk, ThreadID: res.ConversationID, Text: res.Response})
+			cb(Event{Kind: EvChunk, ThreadID: threadID, Text: res.Response})
 		}
 		if res.Usage.TotalTokens > 0 {
-			cb(Event{Kind: EvUsage, ThreadID: res.ConversationID, Used: res.Usage.TotalTokens})
+			cb(Event{Kind: EvUsage, ThreadID: threadID, Used: res.Usage.TotalTokens})
 		}
 	}
-	return res.ConversationID, nil
+	return res.Status, nil
 }
 
 // ParseAgyResultJSON extracts the AgyResult object from CLI stdout even when warnings precede it.
@@ -144,7 +161,6 @@ func ParseAgyResultJSON(raw string) (AgyResult, error) {
 		}
 	}
 
-	// Scan sequentially with json.Decoder across every '{' candidate in case output spans lines.
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '{' {
 			continue
@@ -167,9 +183,9 @@ func AskAgy(ctx context.Context, prompt string, conversationID string, model str
 	return AskAgyInDir(ctx, EnsurePlaygroundDir(), prompt, conversationID, model, effort, nil)
 }
 
-// AskAgyInDir invokes `agy` inside cwd with --sandbox and a kill-on-close Job Object.
+// AskAgyInDir invokes `agy` inside cwd with --sandbox --mode plan and a kill-on-close Job Object.
 func AskAgyInDir(ctx context.Context, cwd string, prompt string, conversationID string, model string, effort string, logger *logs.Logger) (AgyResult, error) {
-	args := []string{"--output-format", "json", "--sandbox"}
+	args := []string{"--output-format", "json", "--sandbox", "--mode", "plan"}
 	if conversationID != "" && !strings.HasPrefix(conversationID, "oneshot-") {
 		args = append(args, "--conversation", conversationID)
 	}

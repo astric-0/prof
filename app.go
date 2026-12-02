@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"prof/internal/ai"
 	"prof/internal/logs"
@@ -336,15 +337,12 @@ func (a *App) PickLessonsDir() (string, error) {
 	return chosen, nil
 }
 
-// RestartBackend restarts the long-lived AI backend and marks all threads for lazy reload.
+// RestartBackend restarts the long-lived AI backend; Engine.IsLive resets automatically per process.
 func (a *App) RestartBackend() error {
 	a.logger.Logf("RestartBackend requested")
 	eng := a.currentEngine()
 	if eng != nil {
 		_ = eng.Close()
-	}
-	_ = a.sessions.MarkAllThreadsNotLive()
-	if eng != nil {
 		ctx, cancel := context.WithTimeout(a.rootCtx(), 15*time.Second)
 		defer cancel()
 		return eng.Start(ctx)
@@ -400,9 +398,9 @@ func (a *App) ReadLesson(slug string) (string, error) {
 	return a.lessons.Read(slug)
 }
 
-// GradeLesson applies a spaced-repetition review grade ("again" | "good" | "easy") and rebuilds INDEX.md.
-func (a *App) GradeLesson(slug, quality string, score, of int) (store.Review, error) {
-	return a.lessons.Grade(slug, quality, score, of)
+// GradeLesson applies an idempotent spaced-repetition review grade ("again" | "good" | "easy") for sessionID.
+func (a *App) GradeLesson(slug, quality string, score, of int, sessionID string) (store.Review, error) {
+	return a.lessons.Grade(slug, quality, score, of, sessionID)
 }
 
 // ReviewLesson opens a new session seeded with the lesson note (hidden from user bubble) and starts a review quiz.
@@ -670,7 +668,60 @@ func (a *App) UndoFork(forkID string) (UndoForkResult, error) {
 	return UndoForkResult{ParentSession: parent, ForkSession: archivedFork}, nil
 }
 
-func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, evCh chan ai.Event) {
+// ensureThread prepares a live backend thread for sess, loading existing history or
+// degrading to a new thread with a digest seed if the backend cannot resume it.
+func (a *App) ensureThread(ctx context.Context, sess *store.Session, primary ai.Engine) (eng ai.Engine, threadID string, useOneShot bool) {
+	threadID = sess.ConversationID
+	eng = primary
+
+	if eng == nil {
+		useOneShot = true
+	} else if err := eng.Start(ctx); err != nil {
+		a.logger.Logf("acp unavailable, falling back to AgyOneShot: %v", err)
+		useOneShot = true
+	}
+
+	if !useOneShot {
+		if threadID == "" {
+			tid, _, err := eng.NewThread(ctx, a.cwd)
+			if err != nil {
+				a.logger.Logf("acp NewThread failed, falling back to AgyOneShot: %v", err)
+				useOneShot = true
+			} else {
+				threadID = tid
+				sess.ConversationID = tid
+				sess.Primed = false
+			}
+		} else if !eng.IsLive(threadID) {
+			if err := eng.LoadThread(ctx, threadID, a.cwd); err != nil {
+				a.logger.Logf("acp LoadThread(%s) failed (%v), creating new thread with digest seed", threadID, err)
+				tid, _, nerr := eng.NewThread(ctx, a.cwd)
+				if nerr != nil {
+					a.logger.Logf("acp NewThread fallback failed, using AgyOneShot: %v", nerr)
+					useOneShot = true
+				} else {
+					threadID = tid
+					sess.ConversationID = tid
+					sess.Primed = false
+					if sess.Seed == "" {
+						sess.Seed = buildDigestSeed(*sess, "resumed")
+					}
+				}
+			}
+		}
+	}
+
+	if useOneShot {
+		eng = a.fallback
+		if threadID == "" {
+			tid, _, _ := a.fallback.NewThread(ctx, a.cwd)
+			threadID = tid
+		}
+	}
+	return eng, threadID, useOneShot
+}
+
+func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q *eventQueue) {
 	start := time.Now()
 	sess, ok := a.sessions.Get(r.sessionID)
 	if !ok {
@@ -690,67 +741,17 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 		replyLen = 3
 	}
 
-	eng := a.currentEngine()
-	useOneShot := false
-	threadID := sess.ConversationID
-
-	if eng != nil {
-		if err := eng.Start(ctx); err != nil {
-			a.logger.Logf("acp unavailable, falling back to AgyOneShot: %v", err)
-			useOneShot = true
-		}
-	} else {
-		useOneShot = true
-	}
-
+	eng, threadID, useOneShot := a.ensureThread(ctx, &sess, a.currentEngine())
+	engineMode := "acp"
 	if useOneShot {
-		eng = a.fallback
+		engineMode = "one-shot"
 	}
 
-	// Ensure a backend thread exists (or resume / degrade gracefully).
-	if !useOneShot {
-		if threadID == "" {
-			tid, _, err := eng.NewThread(ctx, a.cwd)
-			if err != nil {
-				a.logger.Logf("acp NewThread failed, falling back to AgyOneShot: %v", err)
-				useOneShot = true
-				eng = a.fallback
-			} else {
-				threadID = tid
-				sess.ConversationID = tid
-				sess.Primed = false
-			}
-		} else if !sess.Primed {
-			if err := eng.LoadThread(ctx, threadID, a.cwd); err != nil {
-				a.logger.Logf("acp LoadThread(%s) failed (%v), creating new thread with digest seed", threadID, err)
-				tid, _, nerr := eng.NewThread(ctx, a.cwd)
-				if nerr != nil {
-					a.logger.Logf("acp NewThread fallback failed, using AgyOneShot: %v", nerr)
-					useOneShot = true
-					eng = a.fallback
-				} else {
-					threadID = tid
-					sess.ConversationID = tid
-					sess.Primed = false
-					if sess.Seed == "" {
-						sess.Seed = buildDigestSeed(sess, "resumed")
-					}
-				}
-			}
-		}
+	var configWarning string
+	if err := eng.Configure(ctx, threadID, model, curSettings.Effort); err != nil {
+		a.logger.Logf("configure thread=%s model=%q effort=%q failed: %v", threadID, model, curSettings.Effort, err)
+		configWarning = fmt.Sprintf("model %q unavailable (%v)", model, err)
 	}
-
-	if useOneShot {
-		if threadID == "" || !strings.HasPrefix(threadID, "oneshot-") {
-			// If sess.ConversationID came from agy --conversation, pass it through; otherwise allocate temp tracking id.
-			if threadID == "" {
-				tid, _, _ := a.fallback.NewThread(ctx, a.cwd)
-				threadID = tid
-			}
-		}
-	}
-
-	_ = eng.Configure(ctx, threadID, model, curSettings.Effort)
 
 	isFirstTurn := !sess.Primed || useOneShot
 	prof := a.profs.Get(sess.ProfID)
@@ -774,12 +775,12 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 		stopReason, promptErr = eng.Prompt(ctx, threadID, promptText)
 	}()
 
-	rawBody, thought, tools, tokensUsed := a.collectStreamEvents(ctx, sess.ID, t.asstID, evCh, promptDone)
+	rawBody, thought, tools, tokensUsed := a.collectStreamEvents(ctx, sess.ID, t.asstID, q, promptDone)
 	<-promptDone
 
 	elapsed := time.Since(start).Seconds()
-	a.logger.Logf("turn session=%s thread=%s stop=%q err=%v elapsed=%.2fs oneshot=%v",
-		sess.ID, threadID, stopReason, promptErr, elapsed, useOneShot)
+	a.logger.Logf("turn session=%s thread=%s stop=%q err=%v elapsed=%.2fs mode=%s",
+		sess.ID, threadID, stopReason, promptErr, elapsed, engineMode)
 
 	if promptErr != nil {
 		stopped := r.wasStopped() || errors.Is(promptErr, context.Canceled)
@@ -806,6 +807,8 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 			Session:     updated,
 			TokensUsed:  tokensUsed,
 			DurationSec: elapsed,
+			EngineMode:  engineMode,
+			Warning:     configWarning,
 			Error:       errText,
 			Stopped:     stopped,
 		})
@@ -814,8 +817,10 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 
 	// Resolve real conversation ID when running via AgyOneShot.
 	finalConvID := threadID
-	if useOneShot && strings.HasPrefix(stopReason, "") && stopReason != "" && strings.HasPrefix(threadID, "oneshot-") {
-		finalConvID = stopReason
+	if useOneShot {
+		if convID := a.fallback.LastConversationID(threadID); convID != "" {
+			finalConvID = convID
+		}
 	}
 
 	parsed := protocol.Parse(rawBody)
@@ -840,8 +845,9 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 	var reviewRes *store.ReviewResult
 	if parsed.Review != nil {
 		quality := store.AutoQuality(parsed.Review.Score, parsed.Review.Of)
-		if sess.LessonSlug != "" {
-			_, _ = a.lessons.Grade(sess.LessonSlug, quality, parsed.Review.Score, parsed.Review.Of)
+		// Auto-grade only during dedicated review sessions, idempotently keyed by sess.ID.
+		if strings.EqualFold(t.req.Mode, "review") && sess.LessonSlug != "" {
+			_, _ = a.lessons.Grade(sess.LessonSlug, quality, parsed.Review.Score, parsed.Review.Of, sess.ID)
 		}
 		reviewRes = &store.ReviewResult{
 			Score:   parsed.Review.Score,
@@ -947,6 +953,8 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 				SavedLesson:   savedLesson,
 				TokensUsed:    tokensUsed,
 				DurationSec:   elapsed,
+				EngineMode:    engineMode,
+				Warning:       configWarning,
 			})
 			return
 		}
@@ -991,6 +999,8 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, e
 		SavedLesson: savedLesson,
 		TokensUsed:  tokensUsed,
 		DurationSec: elapsed,
+		EngineMode:  engineMode,
+		Warning:     configWarning,
 	})
 }
 
@@ -1092,6 +1102,13 @@ func countMessagesBefore(msgs []store.Message, targetID string) int {
 	return n
 }
 
+func capitalizeRole(role string) string {
+	if role == "" {
+		return ""
+	}
+	return strings.ToUpper(role[:1]) + role[1:]
+}
+
 func buildDigestSeed(sess store.Session, reason string) string {
 	var msgs []store.Message
 	for _, m := range sess.Messages {
@@ -1105,7 +1122,7 @@ func buildDigestSeed(sess store.Session, reason string) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Context digest (%s) from session %q:\n", reason, sess.Title))
 	for _, m := range msgs {
-		sb.WriteString(fmt.Sprintf("%s: %s\n\n", strings.Title(m.Role), truncateText(m.Content, 800)))
+		sb.WriteString(fmt.Sprintf("%s: %s\n\n", capitalizeRole(m.Role), truncateText(m.Content, 800)))
 	}
 	return sb.String()
 }
@@ -1114,5 +1131,9 @@ func truncateText(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "\n...[truncated]"
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n...[truncated]"
 }

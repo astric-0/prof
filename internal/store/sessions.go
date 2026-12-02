@@ -395,19 +395,3 @@ func (s *SessionStore) SetArchived(id string, archived bool) error {
 	})
 	return err
 }
-
-// MarkAllThreadsNotLive clears backend live priming so threads reload lazily after restart.
-func (s *SessionStore) MarkAllThreadsNotLive() error {
-	s.indexMu.Lock()
-	ids := append([]string(nil), s.order...)
-	s.indexMu.Unlock()
-	for _, id := range ids {
-		if _, err := s.Mutate(id, func(sess *Session) error {
-			sess.Primed = false
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}

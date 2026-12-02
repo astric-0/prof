@@ -33,31 +33,45 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+type startAttempt struct {
+	done chan struct{}
+	err  error // written before close(done); read after <-done (happens-before)
+}
+
 var mcpPolicyNoiseRe = regexp.MustCompile(`(?i)\b\d+\s+mcp\s+servers?\s+blocked\s+by\s+policy\b[^\n]*\n?`)
 
 // ACP implements Engine over a long-lived `agy acp` stdio JSON-RPC 2.0 process.
 type ACP struct {
-	cwd    string
-	logger *logs.Logger
+	cwd        string
+	logger     *logs.Logger
+	cmdFactory func() *exec.Cmd
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	job     *jobObject
-	started bool
-	models  []ModelInfo
-	spareID string
+	startMu sync.Mutex
+	attempt *startAttempt
+
+	mu        sync.Mutex
+	gen       uint64
+	cmd       *exec.Cmd
+	in        io.WriteCloser
+	job       *jobObject
+	models    []ModelInfo
+	spareID   string
+	live      map[string]bool
+	threadCfg map[string][2]string
 
 	wmu     sync.Mutex
 	nextID  atomic.Int64
 	pmu     sync.Mutex
 	pending map[int64]chan rpcMsg
 
-	supMu      sync.Mutex
-	suppress   map[string]bool // threadID -> suppress UI replay during session/load
-	threadCfg  map[string][2]string
-	onEventMu  sync.RWMutex
-	onEvent    func(Event)
+	supMu    sync.Mutex
+	suppress map[string]bool
+
+	rawMu     sync.Mutex
+	rawInputs map[string]json.RawMessage
+
+	onEventMu sync.RWMutex
+	onEvent   func(Event)
 }
 
 // NewACP creates a long-lived ACP Engine targeting `agy acp --sandbox --disable-telemetry`.
@@ -68,9 +82,18 @@ func NewACP(cwd string, logger *logs.Logger) *ACP {
 	return &ACP{
 		cwd:       cwd,
 		logger:    logger,
+		live:      make(map[string]bool),
+		threadCfg: make(map[string][2]string),
 		pending:   make(map[int64]chan rpcMsg),
 		suppress:  make(map[string]bool),
-		threadCfg: make(map[string][2]string),
+		rawInputs: make(map[string]json.RawMessage),
+		cmdFactory: func() *exec.Cmd {
+			cmd := exec.Command("agy", "acp", "--sandbox", "--disable-telemetry")
+			cmd.Dir = cwd
+			cmd.WaitDelay = 3 * time.Second
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			return cmd
+		},
 	}
 }
 
@@ -89,19 +112,85 @@ func (c *ACP) emit(ev Event) {
 	}
 }
 
-// Start launches `agy acp`, completes `initialize`, and warms one spare thread.
-func (c *ACP) Start(ctx context.Context) error {
-	c.mu.Lock()
-	if c.started {
-		c.mu.Unlock()
-		return nil
+// IsLive reports whether threadID was created or loaded in the currently running backend process.
+func (c *ACP) IsLive(threadID string) bool {
+	if threadID == "" {
+		return false
 	}
-	c.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.live[threadID]
+}
 
-	cmd := exec.Command("agy", "acp", "--sandbox", "--disable-telemetry")
-	cmd.Dir = c.cwd
-	cmd.WaitDelay = 3 * time.Second
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+// Start launches `agy acp` once across concurrent callers using an independent boot context.
+func (c *ACP) Start(ctx context.Context) error {
+	c.startMu.Lock()
+	if c.attempt == nil {
+		a := &startAttempt{done: make(chan struct{})}
+		c.attempt = a
+		go c.boot(a)
+	}
+	a := c.attempt
+	c.startMu.Unlock()
+
+	select {
+	case <-a.done:
+		return a.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *ACP) boot(a *startAttempt) {
+	ictx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	a.err = c.spawnAndInitialize(ictx)
+	if a.err != nil {
+		c.startMu.Lock()
+		if c.attempt == a {
+			c.attempt = nil
+		}
+		c.startMu.Unlock()
+		close(a.done)
+		return
+	}
+	close(a.done)
+
+	// Warm one spare thread in the background once initialize has succeeded.
+	go c.warmSpareThread()
+}
+
+func (c *ACP) warmSpareThread() {
+	c.mu.Lock()
+	gen := c.gen
+	active := c.cmd != nil
+	c.mu.Unlock()
+	if !active {
+		return
+	}
+
+	wctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if tid, models, err := c.newThreadDirectForGen(wctx, c.cwd, gen); err == nil {
+		c.mu.Lock()
+		if c.gen == gen && c.cmd != nil {
+			if len(models) > 0 {
+				c.models = models
+			}
+			if c.spareID == "" {
+				c.spareID = tid
+			}
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *ACP) spawnAndInitialize(ctx context.Context) error {
+	cmd := c.cmdFactory()
+	if cmd.Dir == "" {
+		cmd.Dir = c.cwd
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -119,6 +208,9 @@ func (c *ACP) Start(ctx context.Context) error {
 	job, _ := newKillOnCloseJob()
 	if err := cmd.Start(); err != nil {
 		job.close()
+		if c.logger != nil {
+			c.logger.Logf("acp start failed: %v", err)
+		}
 		return fmt.Errorf("start agy acp: %w", err)
 	}
 	if job != nil && cmd.Process != nil {
@@ -126,18 +218,22 @@ func (c *ACP) Start(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
+	c.gen++
 	c.cmd = cmd
 	c.in = stdin
 	c.job = job
-	c.started = true
+	c.live = make(map[string]bool)
+	c.threadCfg = make(map[string][2]string)
+	c.spareID = ""
 	c.mu.Unlock()
 
 	if c.logger != nil {
-		c.logger.Logf("acp started pid=%d cwd=%s", cmd.Process.Pid, c.cwd)
+		c.logger.Logf("acp started pid=%d cwd=%s", cmd.Process.Pid, cmd.Dir)
 	}
 
-	go c.readLoop(stdout)
-	go c.readStderr(stderr)
+	stderrTail := make(chan string, 1)
+	go c.readStderr(stderr, stderrTail)
+	go c.readLoop(stdout, cmd, stderrTail)
 
 	initParams := map[string]any{
 		"protocolVersion": 1,
@@ -153,36 +249,27 @@ func (c *ACP) Start(ctx context.Context) error {
 		_ = c.Close()
 		return fmt.Errorf("acp initialize: %w", err)
 	}
-
-	// Warm one spare thread asynchronously so the first new tab feels instant.
-	go func() {
-		wctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if tid, models, err := c.newThreadDirect(wctx, c.cwd); err == nil {
-			c.mu.Lock()
-			if len(models) > 0 {
-				c.models = models
-			}
-			if c.spareID == "" {
-				c.spareID = tid
-			}
-			c.mu.Unlock()
-		}
-	}()
-
 	return nil
 }
 
-func (c *ACP) readStderr(r io.Reader) {
+func (c *ACP) readStderr(r io.Reader, tailCh chan<- string) {
 	sc := bufio.NewScanner(r)
+	var tail []string
 	for sc.Scan() {
+		line := sc.Text()
 		if c.logger != nil {
-			c.logger.Logf("acp stderr: %s", sc.Text())
+			c.logger.Logf("acp stderr: %s", line)
+		}
+		tail = append(tail, line)
+		if len(tail) > 10 {
+			tail = tail[1:]
 		}
 	}
+	tailCh <- strings.Join(tail, " | ")
+	close(tailCh)
 }
 
-func (c *ACP) readLoop(r io.Reader) {
+func (c *ACP) readLoop(r io.Reader, ownerCmd *exec.Cmd, stderrTail <-chan string) {
 	br := bufio.NewReaderSize(r, 1<<20)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -207,11 +294,24 @@ func (c *ACP) readLoop(r io.Reader) {
 		}
 		if err != nil {
 			c.failAllPending("backend process exited")
+			waitErr := ownerCmd.Wait()
+			tail := <-stderrTail
+
+			c.startMu.Lock()
 			c.mu.Lock()
-			c.started = false
+			if c.cmd == ownerCmd {
+				c.attempt = nil
+				c.gen++
+				c.cmd = nil
+				c.in = nil
+				c.spareID = ""
+				c.live = make(map[string]bool)
+			}
 			c.mu.Unlock()
+			c.startMu.Unlock()
+
 			if c.logger != nil {
-				c.logger.Logf("acp readLoop ended: %v", err)
+				c.logger.Logf("acp readLoop ended readErr=%v waitErr=%v stderr=%q", err, waitErr, tail)
 			}
 			return
 		}
@@ -329,6 +429,13 @@ func (c *ACP) retryCall(ctx context.Context, method string, params any) (json.Ra
 }
 
 func (c *ACP) newThreadDirect(ctx context.Context, cwd string) (string, []ModelInfo, error) {
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+	return c.newThreadDirectForGen(ctx, cwd, gen)
+}
+
+func (c *ACP) newThreadDirectForGen(ctx context.Context, cwd string, gen uint64) (string, []ModelInfo, error) {
 	if cwd == "" {
 		cwd = c.cwd
 	}
@@ -357,6 +464,13 @@ func (c *ACP) newThreadDirect(ctx context.Context, cwd string) (string, []ModelI
 			models = append(models, ModelInfo{ID: m.ModelID, Name: m.Name})
 		}
 	}
+	if out.SessionID != "" {
+		c.mu.Lock()
+		if c.gen == gen && c.cmd != nil {
+			c.live[out.SessionID] = true
+		}
+		c.mu.Unlock()
+	}
 	return out.SessionID, models, nil
 }
 
@@ -369,23 +483,13 @@ func (c *ACP) NewThread(ctx context.Context, cwd string) (string, []ModelInfo, e
 	spare := c.spareID
 	models := append([]ModelInfo(nil), c.models...)
 	c.spareID = ""
+	if spare != "" {
+		c.live[spare] = true
+	}
 	c.mu.Unlock()
 
 	if spare != "" {
-		go func() {
-			wctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			if tid, m, err := c.newThreadDirect(wctx, c.cwd); err == nil {
-				c.mu.Lock()
-				if len(m) > 0 {
-					c.models = m
-				}
-				if c.spareID == "" {
-					c.spareID = tid
-				}
-				c.mu.Unlock()
-			}
-		}()
+		go c.warmSpareThread()
 		return spare, models, nil
 	}
 	return c.newThreadDirect(ctx, cwd)
@@ -393,6 +497,13 @@ func (c *ACP) NewThread(ctx context.Context, cwd string) (string, []ModelInfo, e
 
 // LoadThread resumes a thread while suppressing replayed session/update events.
 func (c *ACP) LoadThread(ctx context.Context, threadID, cwd string) error {
+	if err := c.Start(ctx); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+
 	if cwd == "" {
 		cwd = c.cwd
 	}
@@ -410,6 +521,13 @@ func (c *ACP) LoadThread(ctx context.Context, threadID, cwd string) error {
 		"cwd":        cwd,
 		"mcpServers": []any{},
 	})
+	if err == nil {
+		c.mu.Lock()
+		if c.gen == gen && c.cmd != nil {
+			c.live[threadID] = true
+		}
+		c.mu.Unlock()
+	}
 	return err
 }
 
@@ -475,16 +593,20 @@ func (c *ACP) Cancel(threadID string) {
 }
 
 func (c *ACP) Close() error {
+	c.startMu.Lock()
+	c.attempt = nil
 	c.mu.Lock()
 	in := c.in
 	cmd := c.cmd
 	job := c.job
+	c.gen++
 	c.in = nil
 	c.cmd = nil
 	c.job = nil
-	c.started = false
 	c.spareID = ""
+	c.live = make(map[string]bool)
 	c.mu.Unlock()
+	c.startMu.Unlock()
 
 	if in != nil {
 		_ = in.Close()
@@ -494,10 +616,36 @@ func (c *ACP) Close() error {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 	}
 	c.failAllPending("acp closed")
 	return nil
+}
+
+func (c *ACP) cacheRawInput(toolCallID string, raw json.RawMessage) {
+	if toolCallID == "" || len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	c.rawMu.Lock()
+	c.rawInputs[toolCallID] = append(json.RawMessage(nil), raw...)
+	c.rawMu.Unlock()
+}
+
+func (c *ACP) lookupRawInput(toolCallID string) json.RawMessage {
+	if toolCallID == "" {
+		return nil
+	}
+	c.rawMu.Lock()
+	defer c.rawMu.Unlock()
+	return c.rawInputs[toolCallID]
+}
+
+func (c *ACP) deleteRawInput(toolCallID string) {
+	if toolCallID == "" {
+		return
+	}
+	c.rawMu.Lock()
+	delete(c.rawInputs, toolCallID)
+	c.rawMu.Unlock()
 }
 
 func (c *ACP) handleRequest(m rpcMsg) {
@@ -512,35 +660,49 @@ func (c *ACP) handleRequest(m rpcMsg) {
 			} `json:"toolCall"`
 			Options []PermOption `json:"options"`
 		}
-		if json.Unmarshal(m.Params, &p) == nil {
-			allow, verdict := EvaluatePermission(p.ToolCall.Kind, p.ToolCall.RawInput, p.ToolCall.Title)
-			optID := PickPermissionOption(p.Options, allow)
+		if err := json.Unmarshal(m.Params, &p); err != nil {
 			if c.logger != nil {
-				c.logger.Logf("perm thread=%s kind=%s title=%q allow=%v verdict=%q opt=%s",
-					p.SessionID, p.ToolCall.Kind, p.ToolCall.Title, allow, verdict, optID)
-			}
-			c.emit(Event{
-				Kind:     EvTool,
-				ThreadID: p.SessionID,
-				Tool: &ToolCall{
-					ID:      p.ToolCall.ToolCallID,
-					Title:   p.ToolCall.Title,
-					Kind:    p.ToolCall.Kind,
-					Status:  verdict,
-					Verdict: verdict,
-				},
-			})
-			outcome := map[string]any{"outcome": "cancelled"}
-			if optID != "" {
-				outcome = map[string]any{"outcome": "selected", "optionId": optID}
+				c.logger.Logf("perm unmarshal failed: %v params=%s", err, string(m.Params))
 			}
 			_ = c.writeJSON(rpcMsg{
 				JSONRPC: "2.0",
 				ID:      m.ID,
-				Result:  mustMarshal(map[string]any{"outcome": outcome}),
+				Result:  mustMarshal(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}),
 			})
 			return
 		}
+
+		ri := p.ToolCall.RawInput
+		if len(ri) == 0 || string(ri) == "null" {
+			ri = c.lookupRawInput(p.ToolCall.ToolCallID)
+		}
+		allow, verdict := EvaluatePermission(p.ToolCall.Kind, ri, p.ToolCall.Title)
+		optID := PickPermissionOption(p.Options, allow)
+		if c.logger != nil {
+			c.logger.Logf("perm thread=%s kind=%s title=%q allow=%v verdict=%q opt=%s",
+				p.SessionID, p.ToolCall.Kind, p.ToolCall.Title, allow, verdict, optID)
+		}
+		c.emit(Event{
+			Kind:     EvTool,
+			ThreadID: p.SessionID,
+			Tool: &ToolCall{
+				ID:      p.ToolCall.ToolCallID,
+				Title:   p.ToolCall.Title,
+				Kind:    p.ToolCall.Kind,
+				Status:  verdict,
+				Verdict: verdict,
+			},
+		})
+		outcome := map[string]any{"outcome": "cancelled"}
+		if optID != "" {
+			outcome = map[string]any{"outcome": "selected", "optionId": optID}
+		}
+		_ = c.writeJSON(rpcMsg{
+			JSONRPC: "2.0",
+			ID:      m.ID,
+			Result:  mustMarshal(map[string]any{"outcome": outcome}),
+		})
+		return
 	}
 
 	_ = c.writeJSON(rpcMsg{
@@ -559,12 +721,13 @@ func (c *ACP) dispatchUpdate(raw json.RawMessage) {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
-			ToolCallID string `json:"toolCallId"`
-			Title      string `json:"title"`
-			Kind       string `json:"kind"`
-			Status     string `json:"status"`
-			Used       int    `json:"used"`
-			Size       int    `json:"size"`
+			ToolCallID string          `json:"toolCallId"`
+			Title      string          `json:"title"`
+			Kind       string          `json:"kind"`
+			Status     string          `json:"status"`
+			RawInput   json.RawMessage `json:"rawInput"`
+			Used       int             `json:"used"`
+			Size       int             `json:"size"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(raw, &msg) != nil {
@@ -592,6 +755,12 @@ func (c *ACP) dispatchUpdate(raw json.RawMessage) {
 			c.emit(Event{Kind: EvThought, ThreadID: msg.SessionID, Text: u.Content.Text})
 		}
 	case "tool_call", "tool_call_update":
+		if len(u.RawInput) > 0 && string(u.RawInput) != "null" {
+			c.cacheRawInput(u.ToolCallID, u.RawInput)
+		}
+		if u.Status == "completed" || u.Status == "failed" {
+			c.deleteRawInput(u.ToolCallID)
+		}
 		c.emit(Event{
 			Kind:     EvTool,
 			ThreadID: msg.SessionID,

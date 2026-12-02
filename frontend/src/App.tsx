@@ -100,6 +100,7 @@ export function App() {
   >({});
   const [errorBySession, setErrorBySession] = useState<Record<string, string>>({});
   const [statsBySession, setStatsBySession] = useState<Record<string, string>>({});
+  const [engineMode, setEngineMode] = useState<string>('acp');
   const [isGhosted, setIsGhosted] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -371,15 +372,20 @@ export function App() {
         api.listLessons().then((l) => setLessons(l || [])).catch(() => {});
       }
 
+      if (done.engineMode) {
+        setEngineMode(done.engineMode);
+      }
+
       if (done.stopped) {
         setStatsBySession((prev) => ({ ...prev, [done.session.id]: 'Stopped' }));
       } else if (done.error) {
         setErrorBySession((prev) => ({ ...prev, [done.session.id]: done.error! }));
       } else {
         setErrorBySession((prev) => ({ ...prev, [done.session.id]: '' }));
+        const stat = `${done.tokensUsed} tok · ${done.durationSec.toFixed(1)}s`;
         setStatsBySession((prev) => ({
           ...prev,
-          [done.session.id]: `${done.tokensUsed} tok · ${done.durationSec.toFixed(1)}s`,
+          [done.session.id]: done.warning ? `${stat} · ⚠ ${done.warning}` : stat,
         }));
       }
     });
@@ -555,10 +561,30 @@ export function App() {
     }
   };
 
-  const handleGrade = async (slug: string | undefined, quality: 'again' | 'good' | 'easy', score: number, of: number) => {
-    if (!slug) return;
+  const handleGrade = async (
+    slug: string | undefined,
+    quality: 'again' | 'good' | 'easy',
+    score: number,
+    of: number,
+    messageId: string,
+  ) => {
+    if (!slug || !activeSession) return;
     try {
-      await api.gradeLesson(slug, quality, score, of);
+      await api.gradeLesson(slug, quality, score, of, activeSession.id);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSession.id
+            ? {
+                ...s,
+                messages: s.messages.map((msg) =>
+                  msg.id === messageId && msg.review
+                    ? { ...msg, review: { ...msg.review, quality } }
+                    : msg,
+                ),
+              }
+            : s,
+        ),
+      );
       await refreshLessons();
       setStatsBySession((prev) => ({ ...prev, [activeId]: `Graded: ${quality}` }));
     } catch (e) {
@@ -1241,24 +1267,36 @@ export function App() {
                           </div>
                           {activeSession.lessonSlug && (
                             <div className="inline-flex items-center gap-1 text-[10px]">
-                              {(['again', 'good', 'easy'] as const).map((q) => (
-                                <button
-                                  key={q}
-                                  type="button"
-                                  onClick={() =>
-                                    handleGrade(activeSession.lessonSlug, q, m.review!.score, m.review!.of)
-                                  }
-                                  className="px-2 py-0.5 rounded border capitalize hover:opacity-85"
-                                  style={{
-                                    borderColor:
-                                      m.review?.quality === q ? '#d97706' : 'var(--border-main)',
-                                    background:
-                                      m.review?.quality === q ? 'rgba(217,119,6,0.18)' : 'var(--bg-muted)',
-                                  }}
-                                >
-                                  {q}
-                                </button>
-                              ))}
+                              {(['again', 'good', 'easy'] as const).map((q) => {
+                                const selected = m.review?.quality === q;
+                                return (
+                                  <button
+                                    key={q}
+                                    type="button"
+                                    onClick={() =>
+                                      handleGrade(
+                                        activeSession.lessonSlug,
+                                        q,
+                                        m.review!.score,
+                                        m.review!.of,
+                                        m.id,
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded border capitalize hover:opacity-85"
+                                    title={selected ? 'Current grade' : `Override grade to ${q}`}
+                                    style={{
+                                      borderColor: selected ? '#d97706' : 'var(--border-main)',
+                                      background: selected
+                                        ? 'rgba(217,119,6,0.18)'
+                                        : 'var(--bg-muted)',
+                                      fontWeight: selected ? 600 : 400,
+                                    }}
+                                  >
+                                    {q}
+                                    {!selected && m.review?.quality ? ' (override)' : ''}
+                                  </button>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -1291,6 +1329,7 @@ export function App() {
             onExplainClipboard={() => api.readClipboardExplain()}
             onStop={() => handleStop(activeId)}
             busy={activeBusy}
+            engineMode={engineMode}
             lastStats={
               activeStream?.tokensUsed && activeStream?.contextSize
                 ? `${activeStream.tokensUsed}/${activeStream.contextSize} ctx`

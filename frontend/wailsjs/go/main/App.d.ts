@@ -16,7 +16,7 @@ export function DockWindow(arg1:string):Promise<void>;
 
 export function GetSettings():Promise<store.Settings>;
 
-export function GradeLesson(arg1:string,arg2:string,arg3:number,arg4:number):Promise<store.Review>;
+export function GradeLesson(arg1:string,arg2:string,arg3:number,arg4:number,arg5:string):Promise<store.Review>;
 
 export function ListLessons():Promise<Array<store.Lesson>>;
 
