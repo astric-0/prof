@@ -26,6 +26,10 @@ export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }
 
+export function GradeLesson(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GradeLesson'](arg1, arg2, arg3, arg4);
+}
+
 export function ListLessons() {
   return window['go']['main']['App']['ListLessons']();
 }
@@ -58,8 +62,32 @@ export function OpenProfsFile() {
   return window['go']['main']['App']['OpenProfsFile']();
 }
 
+export function PickLessonsDir() {
+  return window['go']['main']['App']['PickLessonsDir']();
+}
+
+export function ReadClipboardExplain() {
+  return window['go']['main']['App']['ReadClipboardExplain']();
+}
+
 export function ReadLesson(arg1) {
   return window['go']['main']['App']['ReadLesson'](arg1);
+}
+
+export function RestartBackend() {
+  return window['go']['main']['App']['RestartBackend']();
+}
+
+export function ResumeLesson(arg1) {
+  return window['go']['main']['App']['ResumeLesson'](arg1);
+}
+
+export function RetryLastTurn(arg1) {
+  return window['go']['main']['App']['RetryLastTurn'](arg1);
+}
+
+export function ReviewLesson(arg1) {
+  return window['go']['main']['App']['ReviewLesson'](arg1);
 }
 
 export function SaveSettings(arg1) {
@@ -70,8 +98,16 @@ export function SetWindowOpacity(arg1) {
   return window['go']['main']['App']['SetWindowOpacity'](arg1);
 }
 
-export function StopAsk() {
-  return window['go']['main']['App']['StopAsk']();
+export function ShowAndFocus() {
+  return window['go']['main']['App']['ShowAndFocus']();
+}
+
+export function Side(arg1, arg2) {
+  return window['go']['main']['App']['Side'](arg1, arg2);
+}
+
+export function StopAsk(arg1) {
+  return window['go']['main']['App']['StopAsk'](arg1);
 }
 
 export function ToggleAlwaysOnTop(arg1) {
@@ -80,4 +116,8 @@ export function ToggleAlwaysOnTop(arg1) {
 
 export function ToggleMaximizeWindow() {
   return window['go']['main']['App']['ToggleMaximizeWindow']();
+}
+
+export function UndoFork(arg1) {
+  return window['go']['main']['App']['UndoFork'](arg1);
 }

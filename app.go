@@ -13,67 +13,120 @@ import (
 	"time"
 
 	"prof/internal/ai"
+	"prof/internal/logs"
 	"prof/internal/protocol"
 	"prof/internal/store"
 	"prof/internal/window"
+	"prof/skills"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-// App struct exposes backend methods to the Wails React frontend.
+// App exposes backend methods to the Wails React frontend.
 type App struct {
 	ctx      context.Context
 	dataDir  string
+	cwd      string
+	logger   *logs.Logger
 	profs    *store.ProfStore
 	sessions *store.SessionStore
 	lessons  *store.LessonStore
 	settings *store.SettingsStore
 
-	hwndOnce  sync.Mutex
-	hwnd      uintptr
-	askMu     sync.Mutex
-	askCancel context.CancelFunc
+	engineMu sync.Mutex
+	engine   ai.Engine
+	fallback *ai.AgyOneShot
+
+	hwndOnce sync.Mutex
+	hwnd     uintptr
+
+	runnersMu sync.Mutex
+	runners   map[string]*sessionRunner
+
+	threadMu      sync.Mutex
+	threadSession map[string]string // backend threadID -> sessionID
 }
 
 // AskRequest is sent from the frontend when the user submits a message.
 type AskRequest struct {
 	SessionID   string `json:"sessionId"`
 	Prompt      string `json:"prompt"`
-	Mode        string `json:"mode"`   // optional: ELI5, Deeper, Diagram it, Example, Cheat sheet, Lab, save, review
+	Mode        string `json:"mode"`   // optional: ELI5, Deeper, Diagram it, Example, Cheat sheet, Lab, Quiz, save, review
 	ProfID      string `json:"profId"` // "auto" or specific prof ID ("dev", "phil")
 	Model       string `json:"model"`
 	ReplyLength int    `json:"replyLength,omitempty"` // 1..5 live override from slider
 }
 
-// AskResponse is returned to the frontend after a turn completes.
-type AskResponse struct {
-	Session       store.Session `json:"session"`
-	Forked        bool          `json:"forked"`
-	ParentSession store.Session `json:"parentSession,omitempty"`
-	SavedLesson   *store.Lesson `json:"savedLesson,omitempty"`
-	TokensUsed    int           `json:"tokensUsed"`
-	DurationSec   float64       `json:"durationSec"`
+// AskAck is returned immediately by Ask while results stream asynchronously via Wails events.
+type AskAck struct {
+	SessionID   string `json:"sessionId"`
+	UserID      string `json:"userId"`
+	AssistantID string `json:"assistantId"`
+	Session     store.Session `json:"session"`
 }
 
-// NewApp creates a new App instance and initializes local stores.
-func NewApp() *App {
-	home, _ := os.UserHomeDir()
-	dataDir := filepath.Join(home, ".prof-app")
+// UndoForkResult returns the restored parent and archived fork sessions.
+type UndoForkResult struct {
+	ParentSession store.Session `json:"parentSession"`
+	ForkSession   store.Session `json:"forkSession"`
+}
 
-	settings, _ := store.NewSettingsStore(dataDir)
+// NewApp creates a new App instance and initializes local stores loudly.
+func NewApp() (*App, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	dataDir := filepath.Join(home, ".prof-app")
+	cwd := ai.EnsurePlaygroundDir()
+	logger := logs.New()
+
+	settings, err := store.NewSettingsStore(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("settings store: %w", err)
+	}
 	cur := settings.Get()
 
-	profs, _ := store.NewProfStore(dataDir)
-	sessions, _ := store.NewSessionStore(dataDir)
-	lessons := store.NewLessonStore(cur.LessonsDir)
-
-	return &App{
-		dataDir:  dataDir,
-		profs:    profs,
-		sessions: sessions,
-		lessons:  lessons,
-		settings: settings,
+	profs, err := store.NewProfStore(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("prof store: %w", err)
 	}
+	sessions, err := store.NewSessionStore(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("session store: %w", err)
+	}
+	lessons, err := store.NewLessonStore(cur.LessonsDir, dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("lesson store: %w", err)
+	}
+
+	acpEngine := ai.NewACP(cwd, logger)
+	fallback := ai.NewAgyOneShot(cwd, logger)
+
+	app := &App{
+		dataDir:       dataDir,
+		cwd:           cwd,
+		logger:        logger,
+		profs:         profs,
+		sessions:      sessions,
+		lessons:       lessons,
+		settings:      settings,
+		engine:        acpEngine,
+		fallback:      fallback,
+		runners:       make(map[string]*sessionRunner),
+		threadSession: make(map[string]string),
+	}
+
+	acpEngine.OnEvent(app.onEngineEvent)
+	fallback.OnEvent(app.onEngineEvent)
+	return app, nil
+}
+
+func (a *App) rootCtx() context.Context {
+	if a.ctx != nil {
+		return a.ctx
+	}
+	return context.Background()
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -83,6 +136,91 @@ func (a *App) startup(ctx context.Context) {
 	runtime.WindowSetAlwaysOnTop(ctx, cur.AlwaysOnTop)
 	if cur.ActiveOpacity < 0.995 {
 		a.SetWindowOpacity(cur.ActiveOpacity)
+	}
+	a.logger.Logf("app startup cwd=%s lessonsDir=%s", a.cwd, cur.LessonsDir)
+
+	// Start the long-lived ACP engine asynchronously so window opens instantly.
+	go func() {
+		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := a.currentEngine().Start(sctx); err != nil {
+			a.logger.Logf("acp startup deferred/failed (fallback ready): %v", err)
+		}
+	}()
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	a.logger.Logf("app shutdown")
+	a.runnersMu.Lock()
+	for _, r := range a.runners {
+		r.stop()
+	}
+	a.runnersMu.Unlock()
+
+	if eng := a.currentEngine(); eng != nil {
+		_ = eng.Close()
+	}
+	if a.fallback != nil {
+		_ = a.fallback.Close()
+	}
+}
+
+// ShowAndFocus brings the window forward (used by SingleInstanceLock).
+func (a *App) ShowAndFocus() {
+	if a.ctx != nil {
+		runtime.WindowUnminimise(a.ctx)
+		runtime.WindowShow(a.ctx)
+	}
+	window.FocusWindow(a.resolveHWND())
+}
+
+func (a *App) currentEngine() ai.Engine {
+	a.engineMu.Lock()
+	defer a.engineMu.Unlock()
+	return a.engine
+}
+
+func (a *App) runnerFor(sessionID string) *sessionRunner {
+	a.runnersMu.Lock()
+	defer a.runnersMu.Unlock()
+	r, ok := a.runners[sessionID]
+	if !ok {
+		r = newSessionRunner(a, sessionID)
+		a.runners[sessionID] = r
+	}
+	return r
+}
+
+func (a *App) registerThread(threadID, sessionID string) {
+	if threadID == "" {
+		return
+	}
+	a.threadMu.Lock()
+	a.threadSession[threadID] = sessionID
+	a.threadMu.Unlock()
+}
+
+func (a *App) unregisterThread(threadID string) {
+	if threadID == "" {
+		return
+	}
+	a.threadMu.Lock()
+	delete(a.threadSession, threadID)
+	a.threadMu.Unlock()
+}
+
+func (a *App) onEngineEvent(ev ai.Event) {
+	a.threadMu.Lock()
+	sid := a.threadSession[ev.ThreadID]
+	a.threadMu.Unlock()
+	if sid == "" {
+		return
+	}
+	a.runnersMu.Lock()
+	r := a.runners[sid]
+	a.runnersMu.Unlock()
+	if r != nil {
+		r.pushEvent(ev)
 	}
 }
 
@@ -159,13 +297,14 @@ func (a *App) GetSettings() store.Settings {
 	return a.settings.Get()
 }
 
-// SaveSettings persists user preferences and applies runtime window effects immediately.
+// SaveSettings persists user preferences (ignoring raw LessonsDir changes from JS; use PickLessonsDir).
 func (a *App) SaveSettings(s store.Settings) error {
 	prev := a.settings.Get()
+	// Defense in depth: only PickLessonsDir (native OS dialog) may change LessonsDir.
+	s.LessonsDir = prev.LessonsDir
 	if err := a.settings.Save(s); err != nil {
 		return err
 	}
-	a.lessons.SetRoot(s.LessonsDir)
 	runtime.WindowSetAlwaysOnTop(a.ctx, s.AlwaysOnTop)
 	if prev.DockSide != s.DockSide {
 		a.DockWindow(s.DockSide)
@@ -176,9 +315,46 @@ func (a *App) SaveSettings(s store.Settings) error {
 	return nil
 }
 
+// PickLessonsDir opens a native folder picker and updates LessonsDir securely.
+func (a *App) PickLessonsDir() (string, error) {
+	cur := a.settings.Get()
+	chosen, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title:            "Select Lessons Folder",
+		DefaultDirectory: cur.LessonsDir,
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(chosen) == "" {
+		return cur.LessonsDir, nil
+	}
+	cur.LessonsDir = chosen
+	if err := a.settings.Save(cur); err != nil {
+		return "", err
+	}
+	a.lessons.SetRoot(chosen)
+	return chosen, nil
+}
+
+// RestartBackend restarts the long-lived AI backend and marks all threads for lazy reload.
+func (a *App) RestartBackend() error {
+	a.logger.Logf("RestartBackend requested")
+	eng := a.currentEngine()
+	if eng != nil {
+		_ = eng.Close()
+	}
+	_ = a.sessions.MarkAllThreadsNotLive()
+	if eng != nil {
+		ctx, cancel := context.WithTimeout(a.rootCtx(), 15*time.Second)
+		defer cancel()
+		return eng.Start(ctx)
+	}
+	return nil
+}
+
 // ListModels returns available AI models from `agy models`.
 func (a *App) ListModels() []ai.ModelInfo {
-	ctx, cancel := context.WithTimeout(a.ctx, 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.rootCtx(), 12*time.Second)
 	defer cancel()
 	return ai.ListModels(ctx)
 }
@@ -214,7 +390,7 @@ func (a *App) ArchiveSession(id string, archived bool) error {
 	return a.sessions.SetArchived(id, archived)
 }
 
-// ListLessons returns saved lesson notes from the configured lessons folder.
+// ListLessons returns saved lesson notes with spaced-repetition due state.
 func (a *App) ListLessons() ([]store.Lesson, error) {
 	return a.lessons.List()
 }
@@ -224,10 +400,87 @@ func (a *App) ReadLesson(slug string) (string, error) {
 	return a.lessons.Read(slug)
 }
 
+// GradeLesson applies a spaced-repetition review grade ("again" | "good" | "easy") and rebuilds INDEX.md.
+func (a *App) GradeLesson(slug, quality string, score, of int) (store.Review, error) {
+	return a.lessons.Grade(slug, quality, score, of)
+}
+
+// ReviewLesson opens a new session seeded with the lesson note (hidden from user bubble) and starts a review quiz.
+func (a *App) ReviewLesson(slug string) (AskAck, error) {
+	raw, err := a.lessons.Read(slug)
+	if err != nil {
+		return AskAck{}, err
+	}
+	title := slug
+	for _, ls := range a.mustListLessons() {
+		if ls.Slug == slug {
+			title = ls.Title
+			break
+		}
+	}
+	sess, err := a.sessions.Create("Review: "+title, "dev", nil)
+	if err != nil {
+		return AskAck{}, err
+	}
+	sess.LessonSlug = slug
+	sess.Seed = "The student clicked Review on this saved lesson note. Quiz them on it (SKILL.md Step 6, 3 questions one at a time, ending with <!--prof-review {\"score\":<n>,\"of\":3}-->):\n\n" + truncateText(raw, 10000)
+	if err := a.sessions.Upsert(sess); err != nil {
+		return AskAck{}, err
+	}
+	cur := a.settings.Get()
+	return a.Ask(AskRequest{
+		SessionID:   sess.ID,
+		Prompt:      "Quiz me on this lesson.",
+		Mode:        "review",
+		ProfID:      "auto",
+		Model:       cur.Model,
+		ReplyLength: cur.ReplyLength,
+	})
+}
+
+// ResumeLesson opens a new session seeded with a saved lesson note to continue learning.
+func (a *App) ResumeLesson(slug string) (AskAck, error) {
+	raw, err := a.lessons.Read(slug)
+	if err != nil {
+		return AskAck{}, err
+	}
+	title := slug
+	for _, ls := range a.mustListLessons() {
+		if ls.Slug == slug {
+			title = ls.Title
+			break
+		}
+	}
+	sess, err := a.sessions.Create(title, "dev", nil)
+	if err != nil {
+		return AskAck{}, err
+	}
+	sess.LessonSlug = slug
+	sess.Seed = "The student is resuming this saved lesson note. Greet back in one line, recap the core in two, and ask what to dig into:\n\n" + truncateText(raw, 10000)
+	if err := a.sessions.Upsert(sess); err != nil {
+		return AskAck{}, err
+	}
+	cur := a.settings.Get()
+	return a.Ask(AskRequest{
+		SessionID:   sess.ID,
+		Prompt:      "Let's resume this lesson.",
+		Mode:        "",
+		ProfID:      "auto",
+		Model:       cur.Model,
+		ReplyLength: cur.ReplyLength,
+	})
+}
+
+func (a *App) mustListLessons() []store.Lesson {
+	ls, _ := a.lessons.List()
+	return ls
+}
+
 // OpenLessonsFolder opens the lessons directory in Windows Explorer.
 func (a *App) OpenLessonsFolder() error {
-	_ = os.MkdirAll(a.lessons.Root(), 0o755)
-	cmd := exec.Command("explorer.exe", a.lessons.Root())
+	root := a.lessons.Root()
+	_ = os.MkdirAll(root, 0o755)
+	cmd := exec.Command("explorer.exe", root)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Start()
 }
@@ -241,14 +494,72 @@ func (a *App) OpenIndexFile() error {
 	return cmd.Start()
 }
 
-// Ask sends a prompt to `agy` using the [prof-app] protocol, handles auto-tab forking, and persists state.
-func (a *App) Ask(req AskRequest) (AskResponse, error) {
+// ReadClipboardExplain reads the Windows clipboard text (capped at ~6 KB) for quick explanation.
+func (a *App) ReadClipboardExplain() string {
+	return window.ReadClipboardText(6000)
+}
+
+// Ask persists the user turn immediately, enqueues execution on the session's runner, and returns AskAck.
+func (a *App) Ask(req AskRequest) (AskAck, error) {
+	return a.enqueueAsk(req, false)
+}
+
+// Side creates a fresh forked tab from sessionID with carried context and runs prompt there.
+func (a *App) Side(sessionID, prompt string) (AskAck, error) {
+	parent, ok := a.sessions.Get(sessionID)
+	if !ok {
+		return AskAck{}, fmt.Errorf("session %q not found", sessionID)
+	}
+	forked, err := a.sessions.Create("Aside: "+truncateText(strings.TrimSpace(prompt), 36), parent.ProfID, parent.Tags)
+	if err != nil {
+		return AskAck{}, err
+	}
+	forked.RouteFrom = parent.ID
+	forked.Seed = buildDigestSeed(parent, "side")
+	if err := a.sessions.Upsert(forked); err != nil {
+		return AskAck{}, err
+	}
+	cur := a.settings.Get()
+	return a.enqueueAsk(AskRequest{
+		SessionID:   forked.ID,
+		Prompt:      prompt,
+		ProfID:      parent.ProfID,
+		Model:       cur.Model,
+		ReplyLength: cur.ReplyLength,
+	}, true)
+}
+
+// RetryLastTurn re-enqueues the last user prompt in the session.
+func (a *App) RetryLastTurn(sessionID string) (AskAck, error) {
+	sess, ok := a.sessions.Get(sessionID)
+	if !ok {
+		return AskAck{}, fmt.Errorf("session %q not found", sessionID)
+	}
+	var lastPrompt string
+	for i := len(sess.Messages) - 1; i >= 0; i-- {
+		if sess.Messages[i].Role == "user" {
+			lastPrompt = sess.Messages[i].Content
+			break
+		}
+	}
+	if strings.TrimSpace(lastPrompt) == "" {
+		return AskAck{}, fmt.Errorf("no previous prompt to retry")
+	}
+	cur := a.settings.Get()
+	return a.Ask(AskRequest{
+		SessionID:   sessionID,
+		Prompt:      lastPrompt,
+		ProfID:      sess.ProfID,
+		Model:       cur.Model,
+		ReplyLength: cur.ReplyLength,
+	})
+}
+
+func (a *App) enqueueAsk(req AskRequest, forceSide bool) (AskAck, error) {
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" && req.Mode == "" {
-		return AskResponse{}, fmt.Errorf("prompt cannot be empty")
+		return AskAck{}, fmt.Errorf("prompt cannot be empty")
 	}
-
-	curSettings := a.settings.Get()
 
 	var sess store.Session
 	var ok bool
@@ -263,7 +574,7 @@ func (a *App) Ask(req AskRequest) (AskResponse, error) {
 		var err error
 		sess, err = a.sessions.Create("New Session", detected.ID, nil)
 		if err != nil {
-			return AskResponse{}, err
+			return AskAck{}, err
 		}
 	} else if len(sess.Messages) == 0 && (req.ProfID == "" || req.ProfID == "auto") {
 		sess.ProfID = a.profs.Detect(prompt).ID
@@ -271,190 +582,469 @@ func (a *App) Ask(req AskRequest) (AskResponse, error) {
 		sess.ProfID = req.ProfID
 	}
 
-	prof := a.profs.Get(sess.ProfID)
-	now := time.Now().UTC().Format(time.RFC3339)
-
 	displayPrompt := prompt
 	if req.Mode != "" && displayPrompt == "" {
 		displayPrompt = req.Mode
 	}
+	now := time.Now().UTC().Format(time.RFC3339)
 	userMsg := store.Message{
 		ID:        fmt.Sprintf("u-%d", time.Now().UnixNano()),
 		Role:      "user",
 		Content:   displayPrompt,
 		Timestamp: now,
 	}
+	asstMsg := store.Message{
+		ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()+1),
+		Role:      "assistant",
+		Content:   "",
+		Timestamp: now,
+	}
 
-	model := strings.TrimSpace(req.Model)
+	updated, err := a.sessions.Mutate(sess.ID, func(s *store.Session) error {
+		s.ProfID = sess.ProfID
+		s.Messages = append(s.Messages, userMsg, asstMsg)
+		return nil
+	})
+	if err != nil {
+		return AskAck{}, err
+	}
+
+	r := a.runnerFor(updated.ID)
+	r.enqueue(queuedTurn{
+		req:       req,
+		userID:    userMsg.ID,
+		asstID:    asstMsg.ID,
+		forceSide: forceSide,
+	})
+
+	return AskAck{
+		SessionID:   updated.ID,
+		UserID:      userMsg.ID,
+		AssistantID: asstMsg.ID,
+		Session:     updated,
+	}, nil
+}
+
+// StopAsk cancels and clears the queue only for the given sessionID.
+func (a *App) StopAsk(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.runnerFor(sessionID).stop()
+}
+
+// UndoFork moves a forked exchange back into its parent session and archives the fork.
+func (a *App) UndoFork(forkID string) (UndoForkResult, error) {
+	fork, ok := a.sessions.Get(forkID)
+	if !ok {
+		return UndoForkResult{}, fmt.Errorf("fork session %q not found", forkID)
+	}
+	if fork.RouteFrom == "" {
+		return UndoForkResult{}, fmt.Errorf("session %q is not a fork", forkID)
+	}
+
+	parent, err := a.sessions.Mutate(fork.RouteFrom, func(p *store.Session) error {
+		// Remove the "moved to its own tab" note referencing forkID.
+		cleaned := make([]store.Message, 0, len(p.Messages)+len(fork.Messages))
+		for _, m := range p.Messages {
+			if m.Role == "note" && m.ForkID == forkID {
+				continue
+			}
+			cleaned = append(cleaned, m)
+		}
+		cleaned = append(cleaned, fork.Messages...)
+		p.Messages = cleaned
+		return nil
+	})
+	if err != nil {
+		return UndoForkResult{}, err
+	}
+
+	archivedFork, err := a.sessions.Mutate(forkID, func(f *store.Session) error {
+		f.Archived = true
+		return nil
+	})
+	if err != nil {
+		return UndoForkResult{}, err
+	}
+	return UndoForkResult{ParentSession: parent, ForkSession: archivedFork}, nil
+}
+
+func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, evCh chan ai.Event) {
+	start := time.Now()
+	sess, ok := a.sessions.Get(r.sessionID)
+	if !ok {
+		return
+	}
+
+	curSettings := a.settings.Get()
+	model := strings.TrimSpace(t.req.Model)
 	if model == "" {
 		model = curSettings.Model
 	}
-	replyLen := req.ReplyLength
+	replyLen := t.req.ReplyLength
 	if replyLen < 1 || replyLen > 5 {
 		replyLen = curSettings.ReplyLength
 	}
-
-	fullPrompt := buildProfPrompt(sess, prof, prompt, req.Mode, replyLen)
-
-	askCtx, cancel := context.WithCancel(a.ctx)
-	a.askMu.Lock()
-	if a.askCancel != nil {
-		a.askCancel()
+	if replyLen < 1 || replyLen > 5 {
+		replyLen = 3
 	}
-	a.askCancel = cancel
-	a.askMu.Unlock()
-	defer func() {
-		cancel()
-		a.askMu.Lock()
-		a.askCancel = nil
-		a.askMu.Unlock()
-	}()
 
-	agyRes, err := ai.AskAgy(askCtx, fullPrompt, sess.ConversationID, model, curSettings.Effort)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return AskResponse{}, fmt.Errorf("stopped by user")
+	eng := a.currentEngine()
+	useOneShot := false
+	threadID := sess.ConversationID
+
+	if eng != nil {
+		if err := eng.Start(ctx); err != nil {
+			a.logger.Logf("acp unavailable, falling back to AgyOneShot: %v", err)
+			useOneShot = true
 		}
-		return AskResponse{}, err
+	} else {
+		useOneShot = true
 	}
 
-	parsed := protocol.Parse(agyRes.Response)
-	assistantMsg := store.Message{
-		ID:          fmt.Sprintf("a-%d", time.Now().UnixNano()),
-		Role:        "assistant",
-		Content:     parsed.Body,
-		Corrections: parsed.Corrections,
-		Timestamp:   time.Now().UTC().Format(time.RFC3339),
-	}
-	if parsed.Review != nil {
-		assistantMsg.Review = &store.ReviewResult{
-			Score: parsed.Review.Score,
-			Of:    parsed.Review.Of,
-		}
+	if useOneShot {
+		eng = a.fallback
 	}
 
-	var savedLesson *store.Lesson
-	if parsed.LessonRaw != "" {
-		if ls, err := a.lessons.Save(parsed.LessonRaw); err == nil {
-			savedLesson = &ls
-			if assistantMsg.Content == "" {
-				assistantMsg.Content = fmt.Sprintf("Saved lesson **%s** to `%s`.", ls.Title, ls.FilePath)
+	// Ensure a backend thread exists (or resume / degrade gracefully).
+	if !useOneShot {
+		if threadID == "" {
+			tid, _, err := eng.NewThread(ctx, a.cwd)
+			if err != nil {
+				a.logger.Logf("acp NewThread failed, falling back to AgyOneShot: %v", err)
+				useOneShot = true
+				eng = a.fallback
+			} else {
+				threadID = tid
+				sess.ConversationID = tid
+				sess.Primed = false
+			}
+		} else if !sess.Primed {
+			if err := eng.LoadThread(ctx, threadID, a.cwd); err != nil {
+				a.logger.Logf("acp LoadThread(%s) failed (%v), creating new thread with digest seed", threadID, err)
+				tid, _, nerr := eng.NewThread(ctx, a.cwd)
+				if nerr != nil {
+					a.logger.Logf("acp NewThread fallback failed, using AgyOneShot: %v", nerr)
+					useOneShot = true
+					eng = a.fallback
+				} else {
+					threadID = tid
+					sess.ConversationID = tid
+					sess.Primed = false
+					if sess.Seed == "" {
+						sess.Seed = buildDigestSeed(sess, "resumed")
+					}
+				}
 			}
 		}
 	}
 
-	if assistantMsg.Content == "" {
-		if rawTrim := strings.TrimSpace(agyRes.Response); rawTrim != "" {
-			assistantMsg.Content = rawTrim
-		} else {
-			return AskResponse{}, fmt.Errorf("agy returned an empty response (status: %s)", agyRes.Status)
+	if useOneShot {
+		if threadID == "" || !strings.HasPrefix(threadID, "oneshot-") {
+			// If sess.ConversationID came from agy --conversation, pass it through; otherwise allocate temp tracking id.
+			if threadID == "" {
+				tid, _, _ := a.fallback.NewThread(ctx, a.cwd)
+				threadID = tid
+			}
 		}
 	}
 
-	// Fork a new session tab automatically when relation is "side" or "new" and current session already has turns.
-	isQuizOrReview := strings.EqualFold(req.Mode, "Quiz") || strings.EqualFold(req.Mode, "review")
-	shouldFork := curSettings.AutoFork &&
+	_ = eng.Configure(ctx, threadID, model, curSettings.Effort)
+
+	isFirstTurn := !sess.Primed || useOneShot
+	prof := a.profs.Get(sess.ProfID)
+	existingLesson := ""
+	if strings.EqualFold(t.req.Mode, "save") && sess.LessonSlug != "" {
+		if oldMD, err := a.lessons.Read(sess.LessonSlug); err == nil {
+			existingLesson = oldMD
+		}
+	}
+
+	promptText := a.buildPrompt(sess, prof, t.req.Prompt, t.req.Mode, replyLen, isFirstTurn, existingLesson)
+
+	a.registerThread(threadID, sess.ID)
+	defer a.unregisterThread(threadID)
+
+	promptDone := make(chan struct{})
+	var stopReason string
+	var promptErr error
+	go func() {
+		defer close(promptDone)
+		stopReason, promptErr = eng.Prompt(ctx, threadID, promptText)
+	}()
+
+	rawBody, thought, tools, tokensUsed := a.collectStreamEvents(ctx, sess.ID, t.asstID, evCh, promptDone)
+	<-promptDone
+
+	elapsed := time.Since(start).Seconds()
+	a.logger.Logf("turn session=%s thread=%s stop=%q err=%v elapsed=%.2fs oneshot=%v",
+		sess.ID, threadID, stopReason, promptErr, elapsed, useOneShot)
+
+	if promptErr != nil {
+		stopped := r.wasStopped() || errors.Is(promptErr, context.Canceled)
+		errText := promptErr.Error()
+		if stopped {
+			errText = "stopped by user"
+		}
+		updated, _ := a.sessions.Mutate(sess.ID, func(s *store.Session) error {
+			for i := range s.Messages {
+				if s.Messages[i].ID == t.asstID {
+					if rawBody != "" {
+						s.Messages[i].Content = rawBody
+					}
+					s.Messages[i].Thought = thought
+					s.Messages[i].Tools = tools
+					s.Messages[i].Error = errText
+					break
+				}
+			}
+			return nil
+		})
+		a.emitDone(TurnDonePayload{
+			SessionID:   sess.ID,
+			Session:     updated,
+			TokensUsed:  tokensUsed,
+			DurationSec: elapsed,
+			Error:       errText,
+			Stopped:     stopped,
+		})
+		return
+	}
+
+	// Resolve real conversation ID when running via AgyOneShot.
+	finalConvID := threadID
+	if useOneShot && strings.HasPrefix(stopReason, "") && stopReason != "" && strings.HasPrefix(threadID, "oneshot-") {
+		finalConvID = stopReason
+	}
+
+	parsed := protocol.Parse(rawBody)
+
+	// Authoritative lesson save on stopReason.
+	var savedLesson *store.Lesson
+	if parsed.LessonRaw != "" {
+		if ls, err := a.lessons.SaveForSession(parsed.LessonRaw, sess.LessonSlug); err == nil {
+			savedLesson = &ls
+			sess.LessonSlug = ls.Slug
+		}
+	}
+
+	finalBody := parsed.Body
+	if finalBody == "" && savedLesson != nil {
+		finalBody = fmt.Sprintf("Saved lesson **%s** to `%s`.", savedLesson.Title, savedLesson.FilePath)
+	}
+	if finalBody == "" {
+		finalBody = strings.TrimSpace(rawBody)
+	}
+
+	var reviewRes *store.ReviewResult
+	if parsed.Review != nil {
+		quality := store.AutoQuality(parsed.Review.Score, parsed.Review.Of)
+		if sess.LessonSlug != "" {
+			_, _ = a.lessons.Grade(sess.LessonSlug, quality, parsed.Review.Score, parsed.Review.Of)
+		}
+		reviewRes = &store.ReviewResult{
+			Score:   parsed.Review.Score,
+			Of:      parsed.Review.Of,
+			Quality: quality,
+		}
+	}
+
+	// Model-driven persona selection on the first turn (or relation == "new"), with word-boundary keyword fallback.
+	isFirstAnswer := countCompletedTurns(sess.Messages) == 0
+	chosenProfID := sess.ProfID
+	if isFirstAnswer && (t.req.ProfID == "" || t.req.ProfID == "auto") {
+		if parsed.Meta != nil && parsed.Meta.Prof != "" && a.profs.Has(parsed.Meta.Prof) {
+			chosenProfID = strings.ToLower(parsed.Meta.Prof)
+		} else {
+			chosenProfID = a.profs.Detect(t.req.Prompt).ID
+		}
+	}
+
+	// Decide auto-fork (never fork on quiz/review or when there was no prior turn).
+	isQuizOrReview := strings.EqualFold(t.req.Mode, "Quiz") || strings.EqualFold(t.req.Mode, "review")
+	hasPriorTurns := countMessagesBefore(sess.Messages, t.userID) > 0
+	shouldFork := !t.forceSide &&
+		curSettings.AutoFork &&
 		!isQuizOrReview &&
+		hasPriorTurns &&
 		parsed.Meta != nil &&
-		(parsed.Meta.Relation == "side" || parsed.Meta.Relation == "new") &&
-		len(sess.Messages) > 0
+		(parsed.Meta.Relation == "side" || parsed.Meta.Relation == "new")
 
 	if shouldFork {
-		newProfID := sess.ProfID
+		newProfID := chosenProfID
 		if parsed.Meta.Relation == "new" {
-			newProfID = a.profs.Detect(prompt).ID
+			if parsed.Meta.Prof != "" && a.profs.Has(parsed.Meta.Prof) {
+				newProfID = strings.ToLower(parsed.Meta.Prof)
+			} else {
+				newProfID = a.profs.Detect(t.req.Prompt).ID
+			}
 		}
 		newTitle := parsed.Meta.Topic
 		if newTitle == "" {
 			newTitle = "New Topic"
 		}
+
+		// Extract the user message and populate the assistant message for the forked tab.
+		var userMsg, asstMsg store.Message
+		for _, m := range sess.Messages {
+			if m.ID == t.userID {
+				userMsg = m
+			} else if m.ID == t.asstID {
+				asstMsg = m
+			}
+		}
+		asstMsg.Content = finalBody
+		asstMsg.Thought = thought
+		asstMsg.Corrections = parsed.Corrections
+		asstMsg.Tools = tools
+		asstMsg.Review = reviewRes
+		asstMsg.Timestamp = time.Now().UTC().Format(time.RFC3339)
+
 		forkedSess, err := a.sessions.Create(newTitle, newProfID, parsed.Meta.Tags)
-		if err != nil {
-			return AskResponse{}, err
+		if err == nil {
+			// Fresh backend thread for the fork + carried context seed (§2.1).
+			forkedSess.ConversationID = ""
+			forkedSess.Primed = false
+			forkedSess.RouteFrom = sess.ID
+			forkedSess.Seed = fmt.Sprintf(
+				"The student was studying %q in another session and asked a %s question. Your answer is below; continue from here.\n\nStudent: %s\n\nProf: %s",
+				sess.Title, parsed.Meta.Relation, userMsg.Content, truncateText(asstMsg.Content, 8000),
+			)
+			forkedSess.Messages = []store.Message{userMsg, asstMsg}
+			if savedLesson != nil {
+				forkedSess.LessonSlug = savedLesson.Slug
+			}
+			_ = a.sessions.Upsert(forkedSess)
+
+			// Remove the forked turn from parent and leave a small undoable note.
+			parentUpdated, _ := a.sessions.Mutate(sess.ID, func(p *store.Session) error {
+				kept := make([]store.Message, 0, len(p.Messages))
+				for _, m := range p.Messages {
+					if m.ID == t.userID || m.ID == t.asstID {
+						continue
+					}
+					kept = append(kept, m)
+				}
+				kept = append(kept, store.Message{
+					ID:        fmt.Sprintf("n-%d", time.Now().UnixNano()),
+					Role:      "note",
+					Content:   fmt.Sprintf("↳ moved to its own tab: %s", newTitle),
+					ForkID:    forkedSess.ID,
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+				p.ConversationID = finalConvID
+				p.Primed = !useOneShot
+				p.Messages = kept
+				return nil
+			})
+
+			a.emitDone(TurnDonePayload{
+				SessionID:     forkedSess.ID,
+				Session:       forkedSess,
+				Forked:        true,
+				ParentSession: &parentUpdated,
+				SavedLesson:   savedLesson,
+				TokensUsed:    tokensUsed,
+				DurationSec:   elapsed,
+			})
+			return
 		}
-		forkedSess.ConversationID = agyRes.ConversationID
-		forkedSess.Messages = []store.Message{userMsg, assistantMsg}
-		if err := a.sessions.Upsert(forkedSess); err != nil {
-			return AskResponse{}, err
-		}
-		return AskResponse{
-			Session:       forkedSess,
-			Forked:        true,
-			ParentSession: sess,
-			SavedLesson:   savedLesson,
-			TokensUsed:    agyRes.Usage.TotalTokens,
-			DurationSec:   agyRes.DurationSeconds,
-		}, nil
 	}
 
-	// Same session turn
-	if sess.ConversationID == "" {
-		sess.ConversationID = agyRes.ConversationID
-	}
-	if parsed.Meta != nil {
-		if parsed.Meta.Topic != "" && (sess.Title == "New Session" || sess.Title == "") {
-			sess.Title = parsed.Meta.Topic
+	// Normal same-session update.
+	updated, _ := a.sessions.Mutate(sess.ID, func(s *store.Session) error {
+		s.ConversationID = finalConvID
+		s.Primed = !useOneShot
+		s.Seed = "" // consumed on this turn
+		s.ProfID = chosenProfID
+		if savedLesson != nil {
+			s.LessonSlug = savedLesson.Slug
 		}
-		if len(parsed.Meta.Tags) > 0 {
-			sess.Tags = parsed.Meta.Tags
+		if parsed.Meta != nil {
+			if parsed.Meta.Topic != "" && (s.Title == "New Session" || s.Title == "" || strings.HasPrefix(s.Title, "Aside: ")) {
+				s.Title = parsed.Meta.Topic
+			}
+			if len(parsed.Meta.Tags) > 0 {
+				s.Tags = parsed.Meta.Tags
+			}
 		}
-	}
-	sess.Messages = append(sess.Messages, userMsg, assistantMsg)
-	if err := a.sessions.Upsert(sess); err != nil {
-		return AskResponse{}, err
-	}
+		for i := range s.Messages {
+			if s.Messages[i].ID == t.asstID {
+				s.Messages[i].Content = finalBody
+				s.Messages[i].Thought = thought
+				s.Messages[i].Corrections = parsed.Corrections
+				s.Messages[i].Tools = tools
+				s.Messages[i].Review = reviewRes
+				s.Messages[i].Error = ""
+				s.Messages[i].Timestamp = time.Now().UTC().Format(time.RFC3339)
+				break
+			}
+		}
+		return nil
+	})
 
-	return AskResponse{
-		Session:     sess,
+	a.emitDone(TurnDonePayload{
+		SessionID:   updated.ID,
+		Session:     updated,
 		Forked:      false,
 		SavedLesson: savedLesson,
-		TokensUsed:  agyRes.Usage.TotalTokens,
-		DurationSec: agyRes.DurationSeconds,
-	}, nil
+		TokensUsed:  tokensUsed,
+		DurationSec: elapsed,
+	})
 }
 
-// StopAsk cancels the active AI generation process if one is running.
-func (a *App) StopAsk() {
-	a.askMu.Lock()
-	cancel := a.askCancel
-	a.askMu.Unlock()
-	if cancel != nil {
-		cancel()
+func (a *App) emitDone(p TurnDonePayload) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "prof:done", p)
 	}
 }
 
-func replyLengthDirective(level int) string {
-	switch level {
-	case 1:
-		return "Reply length: 1/5 (Terse) — Answer in 2–4 crisp lines only (In one breath + key command/takeaway). Skip tables, diagrams, labs, and extra sections unless explicitly asked. Override any previous turn's length."
-	case 2:
-		return "Reply length: 2/5 (Brief) — Keep it compact: a short core explanation and one quick example or gotcha (under ~120 words). Skip full tables/labs unless asked. Override any previous turn's length."
-	case 4:
-		return "Reply length: 4/5 (Detailed) — Give a thorough explanation with concrete examples, Quick Uses table, Mermaid diagram where helpful, and Gotchas. Override any previous turn's length."
-	case 5:
-		return "Reply length: 5/5 (Deep Dive) — Give an exhaustive deep dive covering underlying mechanics, edge cases, Mermaid diagram, Quick Uses, Gotchas, Try-it-yourself/Thought Experiment, and Study next. Override any previous turn's length."
-	default:
-		return "Reply length: 3/5 (Balanced) — Use the standard structured Prof format with concise, scannable sections. Override any previous turn's length."
-	}
-}
-
-func buildProfPrompt(sess store.Session, prof store.Prof, prompt, mode string, replyLength int) string {
+func (a *App) buildPrompt(
+	sess store.Session,
+	prof store.Prof,
+	prompt, mode string,
+	replyLength int,
+	prime bool,
+	existingLesson string,
+) string {
 	var sb strings.Builder
-	sb.WriteString("Run skill prof.\n")
+	if prime {
+		sb.WriteString("<prof_instructions>\n")
+		sb.WriteString(skills.ProfSkill)
+		sb.WriteString("\n\n")
+		sb.WriteString(skills.ProfAppProtocol)
+		sb.WriteString("\n\nAvailable personas (put the best matching id in <!--prof {\"prof\":\"<id>\",...}-->):\n")
+		for _, p := range a.profs.List() {
+			sb.WriteString(fmt.Sprintf("- %s: %s\n", p.ID, p.Description))
+		}
+		sb.WriteString(prof.SystemHint + "\n")
+		sb.WriteString("</prof_instructions>\n\n")
+		if sess.Seed != "" {
+			sb.WriteString("<carried_context>\n")
+			sb.WriteString(sess.Seed)
+			sb.WriteString("\n</carried_context>\n\n")
+		}
+	}
+
+	title := strings.ReplaceAll(sess.Title, `"`, "")
+	today := time.Now().Format("2006-01-02")
 	sb.WriteString("[prof-app] ")
 	if mode == "review" {
 		sb.WriteString("review ")
 	}
-	title := strings.ReplaceAll(sess.Title, `"`, "")
-	sb.WriteString(fmt.Sprintf("session topic: %s | active prof: %s\n", title, prof.Name))
-	sb.WriteString(prof.SystemHint + "\n")
-	sb.WriteString(replyLengthDirective(replyLength) + "\n")
-	sb.WriteString("Follow app-protocol.md strictly (<!--prof {\"topic\":...,\"relation\":\"same|side|new\",\"tags\":[...]}--> on line 1, ```correction block if needed, ```mermaid for diagrams).\n")
-	if strings.EqualFold(mode, "Quiz") {
-		sb.WriteString("Requested mode: Quiz — Test the student's understanding of what we covered in this session with a 3-question interactive quiz, ONE question at a time. Ask Question 1 first and wait for their reply; after grading Question 3, end with <!--prof-review {\"score\":<n>,\"of\":3}-->. Keep relation as \"same\".\n")
-	} else if mode != "" && mode != "review" {
-		sb.WriteString(fmt.Sprintf("Requested mode: %s\n", mode))
+	sb.WriteString(fmt.Sprintf("topic: %q | prof: %s | len: %d/5 (%s) | today: %s\n",
+		title, prof.ID, replyLength, replyLengthDirective(replyLength), today))
+
+	if strings.EqualFold(mode, "Quiz") || strings.EqualFold(mode, "review") {
+		sb.WriteString("Mode: Quiz — Test the student's understanding with a 3-question interactive quiz, ONE question at a time. Ask Question 1 first and wait; after grading Question 3, end with <!--prof-review {\"score\":<n>,\"of\":3}-->. Keep relation as \"same\".\n")
+	} else if strings.EqualFold(mode, "save") && existingLesson != "" {
+		sb.WriteString("Mode: Save (merge: keep what is still true in the existing note below, add the new material from this session, and return the full merged note inside <<<LESSON ... LESSON>>>).\n")
+		sb.WriteString("<existing_lesson>\n" + truncateText(existingLesson, 8000) + "\n</existing_lesson>\n")
+	} else if mode != "" {
+		sb.WriteString(fmt.Sprintf("Mode: %s\n", mode))
 	}
+
 	sb.WriteString("\nStudent: ")
 	if strings.TrimSpace(prompt) == "" && strings.EqualFold(mode, "Quiz") {
 		sb.WriteString("Quiz me on what we have discussed in this session so far.")
@@ -462,4 +1052,67 @@ func buildProfPrompt(sess store.Session, prof store.Prof, prompt, mode string, r
 		sb.WriteString(prompt)
 	}
 	return sb.String()
+}
+
+func replyLengthDirective(level int) string {
+	switch level {
+	case 1:
+		return "Terse — 2-4 crisp lines only, override earlier turns"
+	case 2:
+		return "Brief — core explanation + one quick example/gotcha under ~120 words, override earlier turns"
+	case 4:
+		return "Detailed — examples, Quick Uses table, Mermaid diagram where helpful, Gotchas, override earlier turns"
+	case 5:
+		return "Deep Dive — exhaustive mechanics, edge cases, Mermaid diagram, Quick Uses, Gotchas, Lab/Thought Experiment, Study next, override earlier turns"
+	default:
+		return "Balanced — standard structured Prof format, concise scannable sections, override earlier turns"
+	}
+}
+
+func countCompletedTurns(msgs []store.Message) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.Content != "" && m.Error == "" {
+			n++
+		}
+	}
+	return n
+}
+
+func countMessagesBefore(msgs []store.Message, targetID string) int {
+	n := 0
+	for _, m := range msgs {
+		if m.ID == targetID {
+			break
+		}
+		if m.Role == "user" || m.Role == "assistant" {
+			n++
+		}
+	}
+	return n
+}
+
+func buildDigestSeed(sess store.Session, reason string) string {
+	var msgs []store.Message
+	for _, m := range sess.Messages {
+		if m.Role == "user" || (m.Role == "assistant" && m.Content != "") {
+			msgs = append(msgs, m)
+		}
+	}
+	if len(msgs) > 12 {
+		msgs = msgs[len(msgs)-12:]
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Context digest (%s) from session %q:\n", reason, sess.Title))
+	for _, m := range msgs {
+		sb.WriteString(fmt.Sprintf("%s: %s\n\n", strings.Title(m.Role), truncateText(m.Content, 800)))
+	}
+	return sb.String()
+}
+
+func truncateText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "\n...[truncated]"
 }

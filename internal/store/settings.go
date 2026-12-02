@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,19 +12,30 @@ import (
 type Settings struct {
 	Theme             string  `json:"theme"`             // "light" | "dark" | "black"
 	GhostMode         bool    `json:"ghostMode"`         // fade window when cursor leaves
-	GhostOpacity      float64 `json:"ghostOpacity"`      // target opacity when ghosted (0.05 - 0.85)
-	ActiveOpacity     float64 `json:"activeOpacity"`     // opacity when cursor is on window (0.50 - 1.00)
+	GhostOpacity      float64 `json:"ghostOpacity"`      // target opacity when ghosted (0.05 - 1.00)
+	ActiveOpacity     float64 `json:"activeOpacity"`     // opacity when cursor is on window (0.40 - 1.00)
 	FadeDelayMs       int     `json:"fadeDelayMs"`       // ms to wait before fading after mouse leave
 	ShowVisibilityBar bool    `json:"showVisibilityBar"` // show compact visibility control strip
 	AlwaysOnTop       bool    `json:"alwaysOnTop"`       // pin above other windows
 	Model             string  `json:"model"`             // agy model override ("" = default)
-	Effort            string  `json:"effort"`            // "" | "low" | "medium" | "high"
+	Effort            string  `json:"effort"`            // "" | "low" | "medium" | "high" | "xhigh"
 	AutoFork          bool    `json:"autoFork"`          // auto-create new tab when subject shifts
 	DefaultProfID     string  `json:"defaultProfId"`     // "auto" | "dev" | "phil"
 	LessonsDir        string  `json:"lessonsDir"`        // lesson save path
 	DockSide          string  `json:"dockSide"`          // "right" | "left"
 	FontScale         float64 `json:"fontScale"`         // text size multiplier (0.85 / 1.0 / 1.15)
 	ReplyLength       int     `json:"replyLength"`       // 1=Terse .. 5=Deep Dive
+}
+
+func defaultLessonsDir() string {
+	const legacyNotes = `C:\Notes\lessons`
+	if info, err := os.Stat(legacyNotes); err == nil && info.IsDir() {
+		return legacyNotes
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, "Documents", "Prof", "lessons")
+	}
+	return legacyNotes
 }
 
 // DefaultSettings returns sensible defaults for a fresh install.
@@ -40,7 +52,7 @@ func DefaultSettings() Settings {
 		Effort:            "",
 		AutoFork:          true,
 		DefaultProfID:     "auto",
-		LessonsDir:        `C:\Notes\lessons`,
+		LessonsDir:        defaultLessonsDir(),
 		DockSide:          "right",
 		FontScale:         1.0,
 		ReplyLength:       3,
@@ -61,10 +73,15 @@ func NewSettingsStore(dataDir string) (*SettingsStore, error) {
 
 	data, err := os.ReadFile(p)
 	if err == nil {
-		_ = json.Unmarshal(data, &s.current)
+		if err := json.Unmarshal(data, &s.current); err != nil {
+			return nil, fmt.Errorf("corrupt %s: %w", p, err)
+		}
+	} else if os.IsNotExist(err) {
+		if err := s.Save(s.current); err != nil {
+			return nil, err
+		}
 	} else {
-		// Persist initial defaults on first launch.
-		_ = s.Save(s.current)
+		return nil, fmt.Errorf("read %s: %w", p, err)
 	}
 
 	// Back-fill zero-value fields with defaults.
@@ -100,37 +117,59 @@ func NewSettingsStore(dataDir string) (*SettingsStore, error) {
 	return s, nil
 }
 
-// Get returns the current settings snapshot.
+// Get returns a copy of the active settings.
 func (s *SettingsStore) Get() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current
 }
 
-// Save persists settings to disk and updates the in-memory copy.
-func (s *SettingsStore) Save(settings Settings) error {
+// Save clamps and persists settings to disk atomically.
+func (s *SettingsStore) Save(next Settings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if settings.GhostOpacity < 0.05 {
-		settings.GhostOpacity = 0.05
-	} else if settings.GhostOpacity > 1.0 {
-		settings.GhostOpacity = 1.0
+
+	if next.GhostOpacity < 0.05 {
+		next.GhostOpacity = 0.05
 	}
-	if settings.ActiveOpacity < 0.30 {
-		settings.ActiveOpacity = 0.30
-	} else if settings.ActiveOpacity > 1.0 {
-		settings.ActiveOpacity = 1.0
+	if next.GhostOpacity > 1.0 {
+		next.GhostOpacity = 1.0
 	}
-	if settings.ReplyLength < 1 {
-		settings.ReplyLength = 1
-	} else if settings.ReplyLength > 5 {
-		settings.ReplyLength = 5
+	if next.ActiveOpacity < 0.40 {
+		next.ActiveOpacity = 0.40
 	}
-	s.current = settings
-	data, err := json.MarshalIndent(settings, "", "  ")
+	if next.ActiveOpacity > 1.0 {
+		next.ActiveOpacity = 1.0
+	}
+	if next.FadeDelayMs < 0 {
+		next.FadeDelayMs = 0
+	}
+	if next.FadeDelayMs > 3000 {
+		next.FadeDelayMs = 3000
+	}
+	if next.LessonsDir == "" {
+		next.LessonsDir = s.current.LessonsDir
+		if next.LessonsDir == "" {
+			next.LessonsDir = defaultLessonsDir()
+		}
+	}
+	if next.DockSide != "left" && next.DockSide != "right" {
+		next.DockSide = "right"
+	}
+	if next.FontScale < 0.75 || next.FontScale > 1.35 {
+		next.FontScale = 1.0
+	}
+	if next.ReplyLength < 1 {
+		next.ReplyLength = 1
+	}
+	if next.ReplyLength > 5 {
+		next.ReplyLength = 5
+	}
+
+	s.current = next
+	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
-	_ = os.MkdirAll(filepath.Dir(s.path), 0o755)
-	return os.WriteFile(s.path, data, 0o644)
+	return writeAtomic(s.path, b)
 }

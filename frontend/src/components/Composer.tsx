@@ -1,12 +1,15 @@
 import React, { useState } from 'react';
 import type { Prof } from '../types';
-import { Send, Square } from 'lucide-react';
+import { Clipboard, GitBranch, Send, Square } from 'lucide-react';
 
 interface ComposerProps {
   profs: Prof[];
   selectedProfId: string; // 'auto' or prof.id
+  canAside: boolean;
   onChangeProf: (id: string) => void;
   onSend: (prompt: string, mode: string) => void;
+  onSide: (prompt: string) => void;
+  onExplainClipboard: () => Promise<string>;
   onStop: () => void;
   busy: boolean;
   lastStats?: string;
@@ -17,22 +20,39 @@ const MODES = ['ELI5', 'Deeper', 'Diagram it', 'Example', 'Cheat sheet', 'Lab', 
 export const Composer: React.FC<ComposerProps> = ({
   profs,
   selectedProfId,
+  canAside,
   onChangeProf,
   onSend,
+  onSide,
+  onExplainClipboard,
   onStop,
   busy,
   lastStats,
 }) => {
   const [text, setText] = useState('');
   const [activeMode, setActiveMode] = useState('');
+  const [asideMode, setAsideMode] = useState(false);
 
   const handleSubmit = () => {
     const trimmed = text.trim();
     if (!trimmed && !activeMode) return;
     if (busy) return;
-    onSend(trimmed, activeMode);
+    if (asideMode && canAside && trimmed) {
+      onSide(trimmed);
+      setAsideMode(false);
+    } else {
+      onSend(trimmed, activeMode);
+    }
     setText('');
     setActiveMode('');
+  };
+
+  const handleClipboard = async () => {
+    if (busy) return;
+    const clip = await onExplainClipboard();
+    if (clip.trim()) {
+      setText(`Explain this:\n\n\`\`\`\n${clip.trim()}\n\`\`\``);
+    }
   };
 
   return (
@@ -53,13 +73,46 @@ export const Composer: React.FC<ComposerProps> = ({
           ))}
         </select>
 
+        {canAside && (
+          <button
+            type="button"
+            onClick={() => setAsideMode((a) => !a)}
+            className="text-[11px] px-2 py-0.5 rounded-full border shrink-0 transition flex items-center gap-1"
+            style={{
+              background: asideMode ? '#7c3aed' : 'var(--bg-card)',
+              color: asideMode ? '#ffffff' : 'var(--text-main)',
+              borderColor: asideMode ? '#7c3aed' : 'var(--border-main)',
+            }}
+            title="Ask aside in a new forked tab without losing this thread"
+          >
+            <GitBranch size={10} /> Aside
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={handleClipboard}
+          className="text-[11px] px-2 py-0.5 rounded-full border shrink-0 transition flex items-center gap-1 hover:opacity-85"
+          style={{
+            background: 'var(--bg-card)',
+            color: 'var(--text-main)',
+            borderColor: 'var(--border-main)',
+          }}
+          title="Paste clipboard text to explain"
+        >
+          <Clipboard size={10} /> Clip
+        </button>
+
         {MODES.map((m) => {
           const isOn = activeMode === m;
           return (
             <button
               key={m}
               type="button"
-              onClick={() => setActiveMode(isOn ? '' : m)}
+              onClick={() => {
+                setAsideMode(false);
+                setActiveMode(isOn ? '' : m);
+              }}
               className="text-[11px] px-2 py-0.5 rounded-full border shrink-0 transition"
               style={{
                 background: isOn ? '#d97706' : 'var(--bg-card)',
@@ -75,7 +128,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
       <div
         className="flex items-end gap-2 rounded-xl border px-3 py-2"
-        style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
+        style={{ background: 'var(--bg-card)', borderColor: asideMode ? '#7c3aed' : 'var(--border-main)' }}
       >
         <textarea
           rows={1}
@@ -88,9 +141,11 @@ export const Composer: React.FC<ComposerProps> = ({
             }
           }}
           placeholder={
-            activeMode === 'Quiz'
-              ? 'Press Enter to start 3-question session quiz, or specify a topic...'
-              : 'Ask Prof anything... (Enter to send)'
+            asideMode
+              ? 'Ask an aside in a new forked tab...'
+              : activeMode === 'Quiz'
+                ? 'Press Enter to start 3-question session quiz, or specify a topic...'
+                : 'Ask Prof anything... (Enter to send)'
           }
           className="flex-1 bg-transparent outline-none resize-none text-sm max-h-28"
           disabled={busy}
@@ -112,7 +167,7 @@ export const Composer: React.FC<ComposerProps> = ({
             onClick={handleSubmit}
             disabled={!text.trim() && !activeMode}
             className="p-2 rounded-lg text-white disabled:opacity-40 transition shrink-0"
-            style={{ background: '#d97706' }}
+            style={{ background: asideMode ? '#7c3aed' : '#d97706' }}
             aria-label="Send"
           >
             <Send size={14} />
@@ -123,7 +178,7 @@ export const Composer: React.FC<ComposerProps> = ({
       <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--text-muted)' }}>
         <span className="flex items-center gap-1.5">
           <span className={`w-1.5 h-1.5 rounded-full ${busy ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`} />
-          {busy ? 'Prof is thinking...' : 'Ready — ask away'}
+          {busy ? 'Prof is streaming...' : asideMode ? 'Aside mode — opens a forked tab' : 'Ready — ask away'}
         </span>
         {lastStats && <span>{lastStats}</span>}
       </div>

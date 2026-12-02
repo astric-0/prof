@@ -13,14 +13,27 @@ export interface Prof {
 export interface ReviewResult {
   score: number;
   of: number;
+  quality?: 'again' | 'good' | 'easy';
+}
+
+export interface ToolChip {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+  verdict?: string;
 }
 
 export interface Message {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'note';
   content: string;
+  thought?: string;
   corrections?: string[];
+  tools?: ToolChip[];
   review?: ReviewResult;
+  error?: string;
+  forkId?: string;
   timestamp: string;
 }
 
@@ -29,6 +42,10 @@ export interface Session {
   title: string;
   profId: string;
   conversationId?: string;
+  seed?: string;
+  primed?: boolean;
+  routeFrom?: string;
+  lessonSlug?: string;
   tags?: string[];
   archived: boolean;
   createdAt: string;
@@ -43,7 +60,14 @@ export interface Lesson {
   created: string;
   summary: string;
   nextReview?: string;
+  due: boolean;
   filePath: string;
+}
+
+export interface Review {
+  step: number;
+  next: string;
+  history: { date: string; quality: string; score?: number; of?: number }[];
 }
 
 export interface Settings {
@@ -78,11 +102,36 @@ export interface AskRequest {
   replyLength?: number;
 }
 
-export interface AskResponse {
+export interface AskAck {
+  sessionId: string;
+  userId: string;
+  assistantId: string;
+  session: Session;
+}
+
+export interface UndoForkResult {
+  parentSession: Session;
+  forkSession: Session;
+}
+
+export interface StreamEventPayload {
+  sessionId: string;
+  messageId: string;
+  kind: 'chunk' | 'thought' | 'tool' | 'usage';
+  text?: string;
+  tool?: ToolChip;
+  tokensUsed?: number;
+  contextSize?: number;
+}
+
+export interface TurnDonePayload {
+  sessionId: string;
   session: Session;
   forked: boolean;
   parentSession?: Session;
   savedLesson?: Lesson;
   tokensUsed: number;
   durationSec: number;
+  error?: string;
+  stopped?: boolean;
 }

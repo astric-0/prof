@@ -23,6 +23,8 @@ interface SettingsModalProps {
   onDockNow: (side: 'left' | 'right') => void;
   onOpenProfsFile: () => void;
   onOpenLessonsFolder: () => void;
+  onPickLessonsDir: () => void;
+  onRestartBackend: () => void;
   onClose: () => void;
 }
 
@@ -64,6 +66,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDockNow,
   onOpenProfsFile,
   onOpenLessonsFolder,
+  onPickLessonsDir,
+  onRestartBackend,
   onClose,
 }) => {
   const [customModel, setCustomModel] = useState(
@@ -468,13 +472,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="space-y-1">
               <label className="text-[11px] font-medium block">Lessons Folder</label>
-              <input
-                type="text"
-                value={settings.lessonsDir}
-                onChange={(e) => patch({ lessonsDir: e.target.value })}
-                className="w-full text-xs px-2.5 py-1 rounded-lg border outline-none font-mono"
-                style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-main)' }}
-              />
+              <div className="flex gap-1.5">
+                <div
+                  className="flex-1 text-xs px-2.5 py-1 rounded-lg border font-mono truncate"
+                  style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
+                  title={settings.lessonsDir}
+                >
+                  {settings.lessonsDir}
+                </div>
+                <button
+                  type="button"
+                  onClick={onPickLessonsDir}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium border hover:opacity-85 shrink-0"
+                  style={{ background: 'var(--bg-muted)', borderColor: 'var(--border-main)' }}
+                >
+                  Choose...
+                </button>
+              </div>
             </div>
 
             <div className="flex gap-2 pt-1">
@@ -495,6 +509,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <FolderOpen size={12} /> Lessons Folder
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={onRestartBackend}
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg border text-[11px] font-medium hover:opacity-80"
+              style={{ background: 'var(--bg-muted)', borderColor: 'var(--border-main)' }}
+            >
+              <RefreshCw size={12} /> Restart AI Backend
+            </button>
           </section>
         </div>
       </div>

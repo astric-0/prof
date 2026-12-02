@@ -1,15 +1,27 @@
 import React, { useMemo, useState } from 'react';
 import type { Lesson, Prof, Session } from '../types';
-import { Archive, BookOpen, ChevronDown, ChevronRight, FolderOpen, FileText, Search } from 'lucide-react';
+import {
+  Archive,
+  BookOpen,
+  CalendarClock,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  FolderOpen,
+  Play,
+  Search,
+} from 'lucide-react';
 
 interface SidebarProps {
   sessions: Session[];
   activeSessionId: string;
+  busyBySession: Record<string, boolean>;
   profs: Prof[];
   lessons: Lesson[];
   onSelectSession: (id: string) => void;
   onArchiveSession: (id: string, archived: boolean) => void;
   onReviewLesson: (lesson: Lesson) => void;
+  onResumeLesson: (lesson: Lesson) => void;
   onOpenFolder: () => void;
   onOpenIndex: () => void;
 }
@@ -26,11 +38,13 @@ function relativeAge(iso: string): string {
 export const Sidebar: React.FC<SidebarProps> = ({
   sessions,
   activeSessionId,
+  busyBySession,
   profs,
   lessons,
   onSelectSession,
   onArchiveSession,
   onReviewLesson,
+  onResumeLesson,
   onOpenFolder,
   onOpenIndex,
 }) => {
@@ -39,6 +53,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const activeSessions = sessions.filter((s) => !s.archived);
   const archivedSessions = sessions.filter((s) => s.archived);
+
+  const dueLessons = useMemo(() => lessons.filter((l) => l.due), [lessons]);
 
   const filteredLessons = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -69,6 +85,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {activeSessions.map((s) => {
               const badge = profBadge(s.profId);
               const isActive = s.id === activeSessionId;
+              const isThinking = !!busyBySession[s.id];
               return (
                 <div
                   key={s.id}
@@ -81,9 +98,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 >
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ background: badge.accent }}
-                      title={badge.name}
+                      className={`w-2 h-2 rounded-full shrink-0 ${isThinking ? 'animate-pulse' : ''}`}
+                      style={{ background: isThinking ? '#f59e0b' : badge.accent }}
+                      title={isThinking ? `${badge.name} (thinking...)` : badge.name}
                     />
                     <span className="truncate">{s.title}</span>
                   </div>
@@ -146,6 +163,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
 
+        {dueLessons.length > 0 && (
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="font-semibold uppercase tracking-wider text-[10px] flex items-center gap-1" style={{ color: '#f59e0b' }}>
+                <CalendarClock size={11} /> Due for review
+              </span>
+              <span
+                className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold"
+                style={{ background: 'rgba(217, 119, 6, 0.2)', color: '#f59e0b' }}
+              >
+                {dueLessons.length}
+              </span>
+            </div>
+            <div className="space-y-1">
+              {dueLessons.map((l) => (
+                <div
+                  key={`due-${l.slug}`}
+                  onClick={() => onReviewLesson(l)}
+                  className="p-2 rounded-md border cursor-pointer hover:opacity-90 flex items-center justify-between gap-2"
+                  style={{ background: 'var(--bg-card)', borderColor: '#d97706' }}
+                  title="Click to start spaced-repetition quiz"
+                >
+                  <span className="font-medium truncate">{l.title}</span>
+                  <span className="text-[10px] shrink-0" style={{ color: '#f59e0b' }}>
+                    Quiz
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div>
           <div className="font-semibold uppercase tracking-wider text-[10px] mb-1.5" style={{ color: 'var(--text-muted)' }}>
             Lessons ({lessons.length})
@@ -174,24 +223,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <div
                   key={l.slug}
                   onClick={() => onReviewLesson(l)}
-                  className="p-2 rounded-md border cursor-pointer hover:opacity-90"
+                  className="group p-2 rounded-md border cursor-pointer hover:opacity-90"
                   style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
-                  title="Click to start a review quiz on this lesson"
+                  title="Click to quiz · or Resume to continue studying"
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="font-medium truncate flex items-center gap-1">
                       <BookOpen size={11} />
                       {l.title}
                     </span>
-                    <span className="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                      {l.created}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onResumeLesson(l);
+                      }}
+                      className="opacity-70 hover:opacity-100 px-1.5 py-0.5 rounded border text-[9px] flex items-center gap-0.5 shrink-0"
+                      style={{ borderColor: 'var(--border-main)', background: 'var(--bg-muted)' }}
+                      title="Resume lesson in a new tab"
+                    >
+                      <Play size={8} /> Resume
+                    </button>
                   </div>
-                  {l.tags.length > 0 && (
-                    <div className="text-[10px] mt-0.5 truncate" style={{ color: 'var(--text-muted)' }}>
-                      {l.tags.map((t) => `#${t}`).join(' ')}
-                    </div>
-                  )}
+                  <div className="flex items-center justify-between gap-1 mt-0.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    <span className="truncate">
+                      {l.tags.length > 0 ? l.tags.map((t) => `#${t}`).join(' ') : l.created}
+                    </span>
+                    {l.nextReview && (
+                      <span className="shrink-0" style={{ color: l.due ? '#f59e0b' : 'var(--text-muted)' }}>
+                        rev {l.nextReview}
+                      </span>
+                    )}
+                  </div>
                 </div>
               ))
             )}

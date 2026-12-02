@@ -6,7 +6,7 @@ import {ai} from '../models';
 
 export function ArchiveSession(arg1:string,arg2:boolean):Promise<void>;
 
-export function Ask(arg1:main.AskRequest):Promise<main.AskResponse>;
+export function Ask(arg1:main.AskRequest):Promise<main.AskAck>;
 
 export function CloseWindow():Promise<void>;
 
@@ -15,6 +15,8 @@ export function CreateSession(arg1:string,arg2:string):Promise<store.Session>;
 export function DockWindow(arg1:string):Promise<void>;
 
 export function GetSettings():Promise<store.Settings>;
+
+export function GradeLesson(arg1:string,arg2:string,arg3:number,arg4:number):Promise<store.Review>;
 
 export function ListLessons():Promise<Array<store.Lesson>>;
 
@@ -32,14 +34,32 @@ export function OpenLessonsFolder():Promise<void>;
 
 export function OpenProfsFile():Promise<void>;
 
+export function PickLessonsDir():Promise<string>;
+
+export function ReadClipboardExplain():Promise<string>;
+
 export function ReadLesson(arg1:string):Promise<string>;
+
+export function RestartBackend():Promise<void>;
+
+export function ResumeLesson(arg1:string):Promise<main.AskAck>;
+
+export function RetryLastTurn(arg1:string):Promise<main.AskAck>;
+
+export function ReviewLesson(arg1:string):Promise<main.AskAck>;
 
 export function SaveSettings(arg1:store.Settings):Promise<void>;
 
 export function SetWindowOpacity(arg1:number):Promise<void>;
 
-export function StopAsk():Promise<void>;
+export function ShowAndFocus():Promise<void>;
+
+export function Side(arg1:string,arg2:string):Promise<main.AskAck>;
+
+export function StopAsk(arg1:string):Promise<void>;
 
 export function ToggleAlwaysOnTop(arg1:boolean):Promise<void>;
 
 export function ToggleMaximizeWindow():Promise<void>;
+
+export function UndoFork(arg1:string):Promise<main.UndoForkResult>;

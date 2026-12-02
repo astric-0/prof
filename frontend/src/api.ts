@@ -1,11 +1,13 @@
 import type {
+  AskAck,
   AskRequest,
-  AskResponse,
   Lesson,
   ModelInfo,
   Prof,
+  Review,
   Session,
   Settings,
+  UndoForkResult,
 } from './types';
 
 function getApp(): any {
@@ -23,8 +25,15 @@ export const api = {
     getApp().ArchiveSession(id, archived),
   listLessons: (): Promise<Lesson[]> => getApp().ListLessons(),
   readLesson: (slug: string): Promise<string> => getApp().ReadLesson(slug),
+  gradeLesson: (slug: string, quality: string, score: number, of: number): Promise<Review> =>
+    getApp().GradeLesson(slug, quality, score, of),
+  reviewLesson: (slug: string): Promise<AskAck> => getApp().ReviewLesson(slug),
+  resumeLesson: (slug: string): Promise<AskAck> => getApp().ResumeLesson(slug),
   openLessonsFolder: (): Promise<void> => getApp().OpenLessonsFolder(),
   openIndexFile: (): Promise<void> => getApp().OpenIndexFile(),
+  pickLessonsDir: (): Promise<string> => getApp().PickLessonsDir(),
+  restartBackend: (): Promise<void> => getApp().RestartBackend(),
+  readClipboardExplain: (): Promise<string> => getApp().ReadClipboardExplain(),
   toggleAlwaysOnTop: (pinned: boolean): Promise<void> =>
     getApp().ToggleAlwaysOnTop(pinned),
   setWindowOpacity: (alpha: number): Promise<void> =>
@@ -36,6 +45,11 @@ export const api = {
   closeWindow: (): Promise<void> => getApp().CloseWindow(),
   getSettings: (): Promise<Settings> => getApp().GetSettings(),
   saveSettings: (s: Settings): Promise<void> => getApp().SaveSettings(s),
-  ask: (req: AskRequest): Promise<AskResponse> => getApp().Ask(req),
-  stopAsk: (): Promise<void> => getApp().StopAsk(),
+  ask: (req: AskRequest): Promise<AskAck> => getApp().Ask(req),
+  side: (sessionId: string, prompt: string): Promise<AskAck> =>
+    getApp().Side(sessionId, prompt),
+  retryLastTurn: (sessionId: string): Promise<AskAck> =>
+    getApp().RetryLastTurn(sessionId),
+  stopAsk: (sessionId: string): Promise<void> => getApp().StopAsk(sessionId),
+  undoFork: (forkId: string): Promise<UndoForkResult> => getApp().UndoFork(forkId),
 };

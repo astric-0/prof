@@ -5,9 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
+
+	"prof/internal/logs"
 )
 
 // AgyResult represents the JSON payload returned by `agy --output-format json`.
@@ -23,16 +28,149 @@ type AgyResult struct {
 	} `json:"usage"`
 }
 
-// ModelInfo describes an available model returned by `agy models`.
-type ModelInfo struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+// AgyOneShot implements Engine by spawning `agy --output-format json` per turn.
+type AgyOneShot struct {
+	cwd    string
+	logger *logs.Logger
+
+	mu      sync.Mutex
+	onEvent func(Event)
+	models  map[string]string // threadID -> model
+	efforts map[string]string // threadID -> effort
+	cancels map[string]context.CancelFunc
 }
 
-// AskAgy invokes the local `agy` CLI with the prompt supplied over stdin and parses its JSON output.
+// NewAgyOneShot creates a one-shot Engine running inside cwd.
+func NewAgyOneShot(cwd string, logger *logs.Logger) *AgyOneShot {
+	if cwd == "" {
+		cwd = EnsurePlaygroundDir()
+	}
+	return &AgyOneShot{
+		cwd:     cwd,
+		logger:  logger,
+		models:  make(map[string]string),
+		efforts: make(map[string]string),
+		cancels: make(map[string]context.CancelFunc),
+	}
+}
+
+func (a *AgyOneShot) Start(ctx context.Context) error { return nil }
+
+func (a *AgyOneShot) NewThread(ctx context.Context, cwd string) (string, []ModelInfo, error) {
+	return fmt.Sprintf("oneshot-%d", time.Now().UnixNano()), ListModels(ctx), nil
+}
+
+func (a *AgyOneShot) LoadThread(ctx context.Context, threadID, cwd string) error {
+	return nil
+}
+
+func (a *AgyOneShot) Configure(ctx context.Context, threadID, model, effort string) error {
+	a.mu.Lock()
+	a.models[threadID] = model
+	a.efforts[threadID] = effort
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *AgyOneShot) OnEvent(fn func(Event)) {
+	a.mu.Lock()
+	a.onEvent = fn
+	a.mu.Unlock()
+}
+
+func (a *AgyOneShot) Cancel(threadID string) {
+	a.mu.Lock()
+	cancel := a.cancels[threadID]
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *AgyOneShot) Close() error {
+	a.mu.Lock()
+	for _, cancel := range a.cancels {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *AgyOneShot) Prompt(ctx context.Context, threadID, text string) (string, error) {
+	a.mu.Lock()
+	model := a.models[threadID]
+	effort := a.efforts[threadID]
+	cb := a.onEvent
+	pCtx, cancel := context.WithCancel(ctx)
+	a.cancels[threadID] = cancel
+	a.mu.Unlock()
+
+	defer func() {
+		cancel()
+		a.mu.Lock()
+		delete(a.cancels, threadID)
+		a.mu.Unlock()
+	}()
+
+	res, err := AskAgyInDir(pCtx, a.cwd, text, threadID, model, effort, a.logger)
+	if err != nil {
+		return "", err
+	}
+	if cb != nil {
+		if res.Response != "" {
+			cb(Event{Kind: EvChunk, ThreadID: res.ConversationID, Text: res.Response})
+		}
+		if res.Usage.TotalTokens > 0 {
+			cb(Event{Kind: EvUsage, ThreadID: res.ConversationID, Used: res.Usage.TotalTokens})
+		}
+	}
+	return res.ConversationID, nil
+}
+
+// ParseAgyResultJSON extracts the AgyResult object from CLI stdout even when warnings precede it.
+func ParseAgyResultJSON(raw string) (AgyResult, error) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var res AgyResult
+		if err := json.Unmarshal([]byte(line), &res); err == nil &&
+			(res.Response != "" || res.ConversationID != "" || res.Status != "") {
+			return res, nil
+		}
+	}
+
+	// Scan sequentially with json.Decoder across every '{' candidate in case output spans lines.
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '{' {
+			continue
+		}
+		dec := json.NewDecoder(strings.NewReader(raw[i:]))
+		var res AgyResult
+		if err := dec.Decode(&res); err == nil &&
+			(res.Response != "" || res.ConversationID != "" || res.Status != "") {
+			return res, nil
+		} else if err == io.EOF {
+			break
+		}
+	}
+
+	return AgyResult{}, fmt.Errorf("unexpected agy output (no valid result JSON): %s", strings.TrimSpace(raw))
+}
+
+// AskAgy invokes the local `agy` CLI in an isolated scratch dir and parses its JSON output.
 func AskAgy(ctx context.Context, prompt string, conversationID string, model string, effort string) (AgyResult, error) {
-	args := []string{"--output-format", "json"}
-	if conversationID != "" {
+	return AskAgyInDir(ctx, EnsurePlaygroundDir(), prompt, conversationID, model, effort, nil)
+}
+
+// AskAgyInDir invokes `agy` inside cwd with --sandbox and a kill-on-close Job Object.
+func AskAgyInDir(ctx context.Context, cwd string, prompt string, conversationID string, model string, effort string, logger *logs.Logger) (AgyResult, error) {
+	args := []string{"--output-format", "json", "--sandbox"}
+	if conversationID != "" && !strings.HasPrefix(conversationID, "oneshot-") {
 		args = append(args, "--conversation", conversationID)
 	}
 	if model != "" {
@@ -43,6 +181,8 @@ func AskAgy(ctx context.Context, prompt string, conversationID string, model str
 	}
 
 	cmd := exec.CommandContext(ctx, "agy", args...)
+	cmd.Dir = cwd
+	cmd.WaitDelay = 3 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Stdin = strings.NewReader(prompt)
 
@@ -50,8 +190,28 @@ func AskAgy(ctx context.Context, prompt string, conversationID string, model str
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	job, _ := newKillOnCloseJob()
+	defer job.close()
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return AgyResult{}, fmt.Errorf("agy start failed: %w", err)
+	}
+	if job != nil && cmd.Process != nil {
+		_ = job.assignPID(cmd.Process.Pid)
+	}
+
+	err := cmd.Wait()
+	if logger != nil {
+		logger.Logf("agy-oneshot exit err=%v elapsed=%s conv=%q", err, time.Since(start).Round(time.Millisecond), conversationID)
+		if se := strings.TrimSpace(stderr.String()); se != "" {
+			logger.Logf("agy-oneshot stderr: %s", se)
+		}
+	}
+
+	if err != nil {
 		if ctx.Err() == context.Canceled {
+			job.close()
 			return AgyResult{}, context.Canceled
 		}
 		msg := strings.TrimSpace(stderr.String())
@@ -61,22 +221,14 @@ func AskAgy(ctx context.Context, prompt string, conversationID string, model str
 		return AgyResult{}, fmt.Errorf("agy failed: %w (%s)", err, msg)
 	}
 
-	raw := stdout.String()
-	idx := strings.Index(raw, "{")
-	if idx < 0 {
-		return AgyResult{}, fmt.Errorf("unexpected agy output (no JSON object): %s", strings.TrimSpace(raw))
-	}
-
-	var res AgyResult
-	if err := json.Unmarshal([]byte(raw[idx:]), &res); err != nil {
-		return AgyResult{}, fmt.Errorf("failed to parse agy JSON: %w", err)
-	}
-	return res, nil
+	return ParseAgyResultJSON(stdout.String())
 }
 
 // ListModels queries `agy models` and falls back to built-in presets if unavailable.
 func ListModels(ctx context.Context) []ModelInfo {
 	cmd := exec.CommandContext(ctx, "agy", "models")
+	cmd.Dir = EnsurePlaygroundDir()
+	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 
 	var stdout bytes.Buffer

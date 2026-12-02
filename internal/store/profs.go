@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -56,8 +58,9 @@ func defaultProfs() []Prof {
 
 // ProfStore manages data-driven prof personas on disk.
 type ProfStore struct {
-	path  string
-	profs []Prof
+	path     string
+	profs    []Prof
+	patterns map[string][]*regexp.Regexp
 }
 
 // NewProfStore loads or seeds ~/.prof-app/profs.json.
@@ -67,25 +70,51 @@ func NewProfStore(dataDir string) (*ProfStore, error) {
 
 	data, err := os.ReadFile(p)
 	if err == nil {
-		if err := json.Unmarshal(data, &s.profs); err == nil && len(s.profs) > 0 {
+		if err := json.Unmarshal(data, &s.profs); err != nil {
+			return nil, fmt.Errorf("corrupt %s: %w", p, err)
+		}
+		if len(s.profs) > 0 {
+			s.compilePatterns()
 			return s, nil
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read %s: %w", p, err)
 	}
 
 	s.profs = defaultProfs()
-	_ = s.save()
+	s.compilePatterns()
+	if err := s.save(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
-func (s *ProfStore) save() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return err
+func (s *ProfStore) compilePatterns() {
+	s.patterns = make(map[string][]*regexp.Regexp, len(s.profs))
+	for _, p := range s.profs {
+		res := make([]*regexp.Regexp, 0, len(p.Keywords))
+		for _, kw := range p.Keywords {
+			kw = strings.ToLower(strings.TrimSpace(kw))
+			if kw == "" {
+				continue
+			}
+			// Use word boundaries around alphanumeric edges so "go" does not match "good" or "Google".
+			prefix := `(?:^|[^a-z0-9_])`
+			suffix := `(?:$|[^a-z0-9_])`
+			if re, err := regexp.Compile(prefix + regexp.QuoteMeta(kw) + suffix); err == nil {
+				res = append(res, re)
+			}
+		}
+		s.patterns[p.ID] = res
 	}
+}
+
+func (s *ProfStore) save() error {
 	b, err := json.MarshalIndent(s.profs, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, b, 0o644)
+	return writeAtomic(s.path, b)
 }
 
 // List returns all configured prof personas.
@@ -93,6 +122,16 @@ func (s *ProfStore) List() []Prof {
 	out := make([]Prof, len(s.profs))
 	copy(out, s.profs)
 	return out
+}
+
+// Has checks whether id corresponds to a configured persona (case-insensitive).
+func (s *ProfStore) Has(id string) bool {
+	for _, p := range s.profs {
+		if strings.EqualFold(p.ID, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // Get finds a prof by ID, falling back to the first prof.
@@ -105,7 +144,7 @@ func (s *ProfStore) Get(id string) Prof {
 	return s.profs[0]
 }
 
-// Detect picks the best-matching prof for a new prompt based on keyword hits.
+// Detect picks the best-matching prof for a new prompt based on word-boundary keyword hits.
 func (s *ProfStore) Detect(prompt string) Prof {
 	lower := strings.ToLower(prompt)
 	best := s.profs[0]
@@ -113,8 +152,8 @@ func (s *ProfStore) Detect(prompt string) Prof {
 
 	for _, p := range s.profs {
 		score := 0
-		for _, kw := range p.Keywords {
-			if strings.Contains(lower, kw) {
+		for _, re := range s.patterns[p.ID] {
+			if re.MatchString(lower) {
 				score++
 			}
 		}

@@ -1,10 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { Lesson, ModelInfo, Prof, Session, Settings, ThemeMode } from './types';
+import { sanitizeStreamingDisplay } from './streaming';
+import type {
+  Lesson,
+  ModelInfo,
+  Prof,
+  Session,
+  Settings,
+  StreamEventPayload,
+  ThemeMode,
+  ToolChip,
+  TurnDonePayload,
+} from './types';
 import { MarkdownView } from './components/MarkdownView';
 import { Sidebar } from './components/Sidebar';
 import { Composer } from './components/Composer';
 import { SettingsModal } from './components/SettingsModal';
+import { EventsOn } from '../wailsjs/runtime/runtime';
 import {
   ArrowLeftToLine,
   ArrowRightToLine,
@@ -19,10 +31,14 @@ import {
   PanelLeft,
   Pin,
   Plus,
+  RotateCcw,
   Save,
+  ShieldAlert,
   SlidersHorizontal,
   Square,
   Sun,
+  Undo2,
+  Wrench,
   X,
 } from 'lucide-react';
 
@@ -68,9 +84,22 @@ export function App() {
   const [activeId, setActiveId] = useState<string>('');
   const [lessons, setLessons] = useState<Lesson[]>([]);
   const [selectedProfId, setSelectedProfId] = useState<string>('auto');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [lastStats, setLastStats] = useState('');
+  const [busyBySession, setBusyBySession] = useState<Record<string, boolean>>({});
+  const [streamBySession, setStreamBySession] = useState<
+    Record<
+      string,
+      {
+        messageId: string;
+        body: string;
+        thought: string;
+        tools: ToolChip[];
+        tokensUsed?: number;
+        contextSize?: number;
+      }
+    >
+  >({});
+  const [errorBySession, setErrorBySession] = useState<Record<string, string>>({});
+  const [statsBySession, setStatsBySession] = useState<Record<string, string>>({});
   const [isGhosted, setIsGhosted] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -84,7 +113,11 @@ export function App() {
   const wasLandscapeRef = useRef<boolean>(window.innerWidth >= 860);
   const settingsRef = useRef<Settings>(settings);
   const settingsOpenRef = useRef<boolean>(settingsOpen);
-  const cancelledRef = useRef<boolean>(false);
+  const activeIdRef = useRef<string>(activeId);
+
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -260,11 +293,102 @@ export function App() {
 
         loadModels();
       } catch (e) {
-        setError(String(e));
+        setErrorBySession((prev) => ({ ...prev, global: String(e) }));
         setSettingsLoaded(true);
       }
     })();
   }, [loadModels]);
+
+  // Subscribe to batched streaming events & completion events from the Go engine.
+  useEffect(() => {
+    const offEvent = EventsOn('prof:event', (ev: StreamEventPayload) => {
+      if (!ev || !ev.sessionId) return;
+      setStreamBySession((prev) => {
+        const cur = prev[ev.sessionId] || {
+          messageId: ev.messageId,
+          body: '',
+          thought: '',
+          tools: [],
+        };
+        if (ev.kind === 'chunk' && ev.text) {
+          return { ...prev, [ev.sessionId]: { ...cur, messageId: ev.messageId, body: cur.body + ev.text } };
+        }
+        if (ev.kind === 'thought' && ev.text) {
+          return {
+            ...prev,
+            [ev.sessionId]: { ...cur, messageId: ev.messageId, thought: cur.thought + ev.text },
+          };
+        }
+        if (ev.kind === 'tool' && ev.tool) {
+          const idx = cur.tools.findIndex((t) => ev.tool!.id && t.id === ev.tool!.id);
+          const nextTools = [...cur.tools];
+          if (idx >= 0) {
+            nextTools[idx] = { ...nextTools[idx], ...ev.tool };
+          } else {
+            nextTools.push(ev.tool);
+          }
+          return { ...prev, [ev.sessionId]: { ...cur, messageId: ev.messageId, tools: nextTools } };
+        }
+        if (ev.kind === 'usage') {
+          return {
+            ...prev,
+            [ev.sessionId]: {
+              ...cur,
+              tokensUsed: ev.tokensUsed || cur.tokensUsed,
+              contextSize: ev.contextSize || cur.contextSize,
+            },
+          };
+        }
+        return prev;
+      });
+    });
+
+    const offDone = EventsOn('prof:done', (done: TurnDonePayload) => {
+      if (!done || !done.session) return;
+      const sourceSid = done.forked && done.parentSession ? done.parentSession.id : done.session.id;
+
+      setBusyBySession((prev) => ({ ...prev, [sourceSid]: false, [done.session.id]: false }));
+      setStreamBySession((prev) => {
+        const next = { ...prev };
+        delete next[sourceSid];
+        delete next[done.session.id];
+        return next;
+      });
+
+      setSessions((prev) => {
+        const filtered = prev.filter((s) => s.id !== done.session.id);
+        const updatedParent = done.parentSession
+          ? filtered.map((s) => (s.id === done.parentSession!.id ? done.parentSession! : s))
+          : filtered;
+        return [done.session, ...updatedParent];
+      });
+
+      if (done.forked && (!activeIdRef.current || activeIdRef.current === done.parentSession?.id)) {
+        setActiveId(done.session.id);
+      }
+
+      if (done.savedLesson) {
+        api.listLessons().then((l) => setLessons(l || [])).catch(() => {});
+      }
+
+      if (done.stopped) {
+        setStatsBySession((prev) => ({ ...prev, [done.session.id]: 'Stopped' }));
+      } else if (done.error) {
+        setErrorBySession((prev) => ({ ...prev, [done.session.id]: done.error! }));
+      } else {
+        setErrorBySession((prev) => ({ ...prev, [done.session.id]: '' }));
+        setStatsBySession((prev) => ({
+          ...prev,
+          [done.session.id]: `${done.tokensUsed} tok · ${done.durationSec.toFixed(1)}s`,
+        }));
+      }
+    });
+
+    return () => {
+      offEvent();
+      offDone();
+    };
+  }, []);
 
   // Sync opacity immediately when ghost settings or modal state changes.
   useEffect(() => {
@@ -301,7 +425,9 @@ export function App() {
       window.clearTimeout(saveTimerRef.current);
     }
     const persist = () => {
-      api.saveSettings(next).catch((e) => setError(String(e)));
+      api.saveSettings(next).catch((e) =>
+        setErrorBySession((prev) => ({ ...prev, [activeIdRef.current || 'global']: String(e) })),
+      );
     };
     if (immediate) {
       persist();
@@ -310,9 +436,14 @@ export function App() {
     }
   }, []);
 
+  const activeBusy = !!busyBySession[activeId];
+  const activeStream = streamBySession[activeId];
+  const activeError = errorBySession[activeId] || errorBySession.global || '';
+  const activeStats = statsBySession[activeId] || '';
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [sessions, activeId, busy]);
+  }, [sessions, activeId, activeBusy, activeStream?.body]);
 
   const activeSession = sessions.find((s) => s.id === activeId);
   const activeProf = profs.find((p) => p.id === activeSession?.profId);
@@ -339,42 +470,42 @@ export function App() {
     }
   };
 
-  const handleStop = async () => {
-    cancelledRef.current = true;
+  const handleStop = async (sessionId = activeId) => {
+    if (!sessionId) return;
     try {
-      await api.stopAsk();
+      await api.stopAsk(sessionId);
     } catch {
       // ignore if already finished
     }
   };
 
+  const applyAck = (ack: { session: Session; assistantId: string }) => {
+    setSessions((prev) => {
+      const rest = prev.filter((s) => s.id !== ack.session.id);
+      return [ack.session, ...rest];
+    });
+    setActiveId(ack.session.id);
+    setBusyBySession((prev) => ({ ...prev, [ack.session.id]: true }));
+    setErrorBySession((prev) => ({ ...prev, [ack.session.id]: '' }));
+    setStreamBySession((prev) => ({
+      ...prev,
+      [ack.session.id]: {
+        messageId: ack.assistantId,
+        body: '',
+        thought: '',
+        tools: [],
+      },
+    }));
+  };
+
   const handleSend = async (prompt: string, mode: string, overrideSession?: Session) => {
     const targetSession = overrideSession || activeSession;
-    if (!targetSession) return;
-    cancelledRef.current = false;
-    setError('');
-    setBusy(true);
-
-    const displayPrompt = prompt.trim() || (mode === 'Quiz' ? 'Quiz me on this session' : mode);
-    const optimisticUserMsg = {
-      id: `opt-${Date.now()}`,
-      role: 'user' as const,
-      content: displayPrompt,
-      timestamp: new Date().toISOString(),
-    };
-
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === targetSession.id
-          ? { ...s, messages: [...s.messages, optimisticUserMsg] }
-          : s,
-      ),
-    );
+    if (!targetSession || busyBySession[targetSession.id]) return;
 
     try {
       const profChoice =
         targetSession.messages.length === 0 ? selectedProfId : targetSession.profId;
-      const res = await api.ask({
+      const ack = await api.ask({
         sessionId: targetSession.id,
         prompt,
         mode,
@@ -382,37 +513,98 @@ export function App() {
         model: settings.model,
         replyLength: settings.replyLength || 3,
       });
-      setSessions((prev) => {
-        const filtered = prev.filter((s) => s.id !== res.session.id);
-        const updatedParent = res.parentSession
-          ? filtered.map((s) => (s.id === res.parentSession!.id ? res.parentSession! : s))
-          : filtered;
-        return [res.session, ...updatedParent];
-      });
-      setActiveId(res.session.id);
-      if (res.savedLesson) {
-        await refreshLessons();
-      }
-      setLastStats(`${res.tokensUsed} tok · ${res.durationSec.toFixed(1)}s`);
+      applyAck(ack);
     } catch (e) {
-      const msg = String(e);
-      if (cancelledRef.current || msg.toLowerCase().includes('stopped by user')) {
-        setLastStats('Stopped');
-      } else {
-        setError(msg);
-      }
-    } finally {
-      setBusy(false);
+      setErrorBySession((prev) => ({ ...prev, [targetSession.id]: String(e) }));
+    }
+  };
+
+  const handleSide = async (prompt: string) => {
+    if (!activeSession || busyBySession[activeSession.id]) return;
+    try {
+      const ack = await api.side(activeSession.id, prompt);
+      applyAck(ack);
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeSession.id]: String(e) }));
+    }
+  };
+
+  const handleRetry = async (sessionId: string) => {
+    if (!sessionId || busyBySession[sessionId]) return;
+    try {
+      const ack = await api.retryLastTurn(sessionId);
+      applyAck(ack);
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [sessionId]: String(e) }));
+    }
+  };
+
+  const handleUndoFork = async (forkId: string) => {
+    try {
+      const res = await api.undoFork(forkId);
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id === res.parentSession.id) return res.parentSession;
+          if (s.id === res.forkSession.id) return res.forkSession;
+          return s;
+        }),
+      );
+      setActiveId(res.parentSession.id);
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeId]: String(e) }));
+    }
+  };
+
+  const handleGrade = async (slug: string | undefined, quality: 'again' | 'good' | 'easy', score: number, of: number) => {
+    if (!slug) return;
+    try {
+      await api.gradeLesson(slug, quality, score, of);
+      await refreshLessons();
+      setStatsBySession((prev) => ({ ...prev, [activeId]: `Graded: ${quality}` }));
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeId]: String(e) }));
     }
   };
 
   const handleReviewLesson = async (lesson: Lesson) => {
-    const raw = await api.readLesson(lesson.slug);
-    const created = await api.createSession(`Review: ${lesson.title}`, 'dev');
-    setSessions((prev) => [created, ...prev]);
-    setActiveId(created.id);
-    if (isNarrow) setSidebarOpen(false);
-    await handleSend(`Quiz me on this lesson:\n\n${raw}`, 'review', created);
+    try {
+      const ack = await api.reviewLesson(lesson.slug);
+      applyAck(ack);
+      if (isNarrow) setSidebarOpen(false);
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeId || 'global']: String(e) }));
+    }
+  };
+
+  const handleResumeLesson = async (lesson: Lesson) => {
+    try {
+      const ack = await api.resumeLesson(lesson.slug);
+      applyAck(ack);
+      if (isNarrow) setSidebarOpen(false);
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeId || 'global']: String(e) }));
+    }
+  };
+
+  const handlePickLessonsDir = async () => {
+    try {
+      const chosen = await api.pickLessonsDir();
+      if (chosen) {
+        setSettings((prev) => ({ ...prev, lessonsDir: chosen }));
+        await refreshLessons();
+      }
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeId || 'global']: String(e) }));
+    }
+  };
+
+  const handleRestartBackend = async () => {
+    try {
+      await api.restartBackend();
+      setStatsBySession((prev) => ({ ...prev, [activeId]: 'Backend restarted' }));
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeId || 'global']: String(e) }));
+    }
   };
 
   const cycleTheme = () => {
@@ -430,7 +622,7 @@ export function App() {
   const openTabs = sessions.filter((s) => !s.archived).slice(0, 14);
   const activeModelLabel =
     models.find((m) => m.id === settings.model)?.name || settings.model || 'Default model';
-  const canQuizOrSave = !busy && !!activeSession && activeSession.messages.length > 0;
+  const canQuizOrSave = !activeBusy && !!activeSession && activeSession.messages.length > 0;
 
   return (
     <div
@@ -823,6 +1015,7 @@ export function App() {
             <Sidebar
               sessions={sessions}
               activeSessionId={activeId}
+              busyBySession={busyBySession}
               profs={profs}
               lessons={lessons}
               onSelectSession={(id) => {
@@ -831,6 +1024,7 @@ export function App() {
               }}
               onArchiveSession={handleArchive}
               onReviewLesson={handleReviewLesson}
+              onResumeLesson={handleResumeLesson}
               onOpenFolder={() => api.openLessonsFolder()}
               onOpenIndex={() => api.openIndexFile()}
             />
@@ -838,13 +1032,27 @@ export function App() {
         )}
 
         <main className="flex-1 flex flex-col min-w-0">
-          {/* Session Tags Strip */}
-          {activeSession?.tags && activeSession.tags.length > 0 && (
+          {/* Session Tags & Fork Banner */}
+          {(activeSession?.routeFrom || (activeSession?.tags && activeSession.tags.length > 0)) && (
             <div
-              className="px-4 py-1 border-b text-[10px] flex items-center justify-end gap-2"
+              className="px-4 py-1 border-b text-[10px] flex items-center justify-between gap-2"
               style={{ borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
             >
-              <span>{activeSession.tags.map((t) => `#${t}`).join(' ')}</span>
+              {activeSession.routeFrom ? (
+                <button
+                  type="button"
+                  onClick={() => handleUndoFork(activeSession.id)}
+                  className="inline-flex items-center gap-1 hover:opacity-80 underline"
+                  style={{ color: '#a78bfa' }}
+                >
+                  <Undo2 size={10} /> Undo fork (move back to parent)
+                </button>
+              ) : (
+                <span />
+              )}
+              {activeSession.tags && activeSession.tags.length > 0 && (
+                <span>{activeSession.tags.map((t) => `#${t}`).join(' ')}</span>
+              )}
             </div>
           )}
 
@@ -861,7 +1069,47 @@ export function App() {
 
             {activeSession?.messages.map((m, idx) => {
               const nextMsg = activeSession.messages[idx + 1];
-              const pinnedCorrections = m.role === 'user' ? nextMsg?.corrections : undefined;
+              const isStreamingThis =
+                activeBusy && activeStream && activeStream.messageId === m.id;
+              const streamView = isStreamingThis
+                ? sanitizeStreamingDisplay(activeStream.body, true)
+                : null;
+              const pinnedCorrections =
+                m.role === 'user'
+                  ? nextMsg?.corrections ||
+                    (activeBusy && activeStream && nextMsg?.id === activeStream.messageId
+                      ? streamView?.corrections
+                      : undefined)
+                  : undefined;
+
+              if (m.role === 'note') {
+                return (
+                  <div
+                    key={m.id}
+                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11px]"
+                    style={{
+                      background: 'var(--bg-sidebar)',
+                      borderColor: 'var(--border-main)',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <span className="truncate">{m.content}</span>
+                    {m.forkId && (
+                      <button
+                        type="button"
+                        onClick={() => handleUndoFork(m.forkId!)}
+                        className="inline-flex items-center gap-1 shrink-0 underline hover:opacity-80"
+                      >
+                        <Undo2 size={10} /> Undo
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
+              const toolsToShow = isStreamingThis ? activeStream.tools : m.tools;
+              const thoughtToShow = isStreamingThis ? activeStream.thought : m.thought;
+              const bodyToShow = isStreamingThis ? streamView?.display || '' : m.content;
 
               return (
                 <div key={m.id} className="space-y-1.5">
@@ -896,20 +1144,123 @@ export function App() {
                       className="rounded-xl px-4 py-3 border space-y-2"
                       style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
                     >
-                      <MarkdownView content={m.content} dark={settings.theme !== 'light'} />
+                      {thoughtToShow && (
+                        <details className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          <summary className="cursor-pointer select-none opacity-75 hover:opacity-100">
+                            Thinking notes
+                          </summary>
+                          <div className="mt-1 whitespace-pre-wrap opacity-80 border-l pl-2" style={{ borderColor: 'var(--border-main)' }}>
+                            {thoughtToShow}
+                          </div>
+                        </details>
+                      )}
+
+                      {toolsToShow && toolsToShow.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {toolsToShow.map((tc, ti) => {
+                            const blocked = tc.verdict?.startsWith('blocked');
+                            return (
+                              <span
+                                key={tc.id || ti}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px]"
+                                style={{
+                                  borderColor: blocked ? 'rgba(220, 38, 38, 0.5)' : 'var(--border-main)',
+                                  background: blocked ? 'rgba(220, 38, 38, 0.1)' : 'var(--bg-muted)',
+                                  color: blocked ? '#f87171' : 'var(--text-muted)',
+                                }}
+                                title={tc.title || tc.kind}
+                              >
+                                {blocked ? <ShieldAlert size={10} /> : <Wrench size={10} />}
+                                <span className="truncate max-w-[180px]">{tc.title || tc.kind}</span>
+                                {tc.verdict && <span>· {tc.verdict}</span>}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {bodyToShow ? (
+                        <MarkdownView content={bodyToShow} dark={settings.theme !== 'light'} />
+                      ) : isStreamingThis ? (
+                        <span className="text-xs flex items-center gap-2" style={{ color: 'var(--text-muted)' }}>
+                          <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                          <span>{activeProf?.name || 'Prof'} is thinking...</span>
+                        </span>
+                      ) : null}
+
+                      {isStreamingThis && streamView?.writingLesson && (
+                        <div className="text-xs italic" style={{ color: '#f59e0b' }}>
+                          📜 writing lesson note...
+                        </div>
+                      )}
+
+                      {isStreamingThis && (
+                        <div className="flex items-center justify-end">
+                          <button
+                            type="button"
+                            onClick={() => handleStop(activeSession.id)}
+                            className="px-2 py-0.5 rounded border text-[10px] font-medium hover:opacity-85"
+                            style={{
+                              borderColor: 'rgba(220, 38, 38, 0.5)',
+                              background: 'rgba(220, 38, 38, 0.12)',
+                              color: '#f87171',
+                            }}
+                          >
+                            Stop
+                          </button>
+                        </div>
+                      )}
+
+                      {m.error && (
+                        <div className="flex items-center justify-between gap-2 text-xs text-red-400 border border-red-500/40 bg-red-500/10 rounded-lg px-2.5 py-1.5">
+                          <span className="truncate">{m.error}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRetry(activeSession.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-red-400/50 hover:opacity-85 shrink-0"
+                          >
+                            <RotateCcw size={10} /> Retry
+                          </button>
+                        </div>
+                      )}
+
                       {m.review && (
-                        <div
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
-                          style={{
-                            borderColor: '#d97706',
-                            background: 'rgba(217, 119, 6, 0.12)',
-                            color: '#f59e0b',
-                          }}
-                        >
-                          <Award size={12} />
-                          <span>
-                            Quiz Score: {m.review.score} / {m.review.of}
-                          </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
+                            style={{
+                              borderColor: '#d97706',
+                              background: 'rgba(217, 119, 6, 0.12)',
+                              color: '#f59e0b',
+                            }}
+                          >
+                            <Award size={12} />
+                            <span>
+                              Quiz Score: {m.review.score} / {m.review.of}
+                            </span>
+                          </div>
+                          {activeSession.lessonSlug && (
+                            <div className="inline-flex items-center gap-1 text-[10px]">
+                              {(['again', 'good', 'easy'] as const).map((q) => (
+                                <button
+                                  key={q}
+                                  type="button"
+                                  onClick={() =>
+                                    handleGrade(activeSession.lessonSlug, q, m.review!.score, m.review!.of)
+                                  }
+                                  className="px-2 py-0.5 rounded border capitalize hover:opacity-85"
+                                  style={{
+                                    borderColor:
+                                      m.review?.quality === q ? '#d97706' : 'var(--border-main)',
+                                    background:
+                                      m.review?.quality === q ? 'rgba(217,119,6,0.18)' : 'var(--bg-muted)',
+                                  }}
+                                >
+                                  {q}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -918,37 +1269,9 @@ export function App() {
               );
             })}
 
-            {busy && (
-              <div
-                className="rounded-xl px-4 py-3 border text-xs flex items-center justify-between gap-2"
-                style={{
-                  background: 'var(--bg-card)',
-                  borderColor: 'var(--border-main)',
-                  color: 'var(--text-muted)',
-                }}
-              >
-                <span className="flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-                  <span>{activeProf?.name || 'Prof'} is thinking...</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={handleStop}
-                  className="px-2 py-0.5 rounded border text-[10px] font-medium hover:opacity-85"
-                  style={{
-                    borderColor: 'rgba(220, 38, 38, 0.5)',
-                    background: 'rgba(220, 38, 38, 0.12)',
-                    color: '#f87171',
-                  }}
-                >
-                  Stop
-                </button>
-              </div>
-            )}
-
-            {error && (
+            {activeError && (
               <div className="text-xs text-red-400 border border-red-500/40 bg-red-500/10 rounded-lg px-3 py-2">
-                {error}
+                {activeError}
               </div>
             )}
             <div ref={chatEndRef} />
@@ -961,11 +1284,18 @@ export function App() {
                 ? activeSession.profId
                 : selectedProfId
             }
+            canAside={!!activeSession && activeSession.messages.length > 0}
             onChangeProf={(id) => setSelectedProfId(id)}
             onSend={handleSend}
-            onStop={handleStop}
-            busy={busy}
-            lastStats={lastStats}
+            onSide={handleSide}
+            onExplainClipboard={() => api.readClipboardExplain()}
+            onStop={() => handleStop(activeId)}
+            busy={activeBusy}
+            lastStats={
+              activeStream?.tokensUsed && activeStream?.contextSize
+                ? `${activeStream.tokensUsed}/${activeStream.contextSize} ctx`
+                : activeStats
+            }
           />
         </main>
       </div>
@@ -981,6 +1311,8 @@ export function App() {
           onDockNow={(side) => api.dockWindow(side)}
           onOpenProfsFile={() => api.openProfsFile()}
           onOpenLessonsFolder={() => api.openLessonsFolder()}
+          onPickLessonsDir={handlePickLessonsDir}
+          onRestartBackend={handleRestartBackend}
           onClose={() => setSettingsOpen(false)}
         />
       )}

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import mermaid from 'mermaid';
 import hljs from 'highlight.js';
@@ -43,14 +44,17 @@ const MermaidBlock: React.FC<{ code: string; dark: boolean }> = ({ code, dark })
     mermaid.initialize({
       startOnLoad: false,
       theme: dark ? 'dark' : 'neutral',
-      securityLevel: 'loose',
+      securityLevel: 'strict',
     });
     const id = 'mmd-' + Math.random().toString(36).slice(2, 10);
     mermaid
       .render(id, code)
       .then((res) => {
         if (!cancelled) {
-          setSvg(res.svg);
+          const cleanSvg = DOMPurify.sanitize(res.svg, {
+            USE_PROFILES: { svg: true, svgFilters: true },
+          });
+          setSvg(cleanSvg);
           setErr('');
         }
       })
@@ -123,7 +127,10 @@ const MermaidBlock: React.FC<{ code: string; dark: boolean }> = ({ code, dark })
 
 const HtmlMarkdown: React.FC<{ text: string }> = ({ text }) => {
   const ref = useRef<HTMLDivElement>(null);
-  const html = useMemo(() => marked.parse(text, { async: false }) as string, [text]);
+  const html = useMemo(() => {
+    const rawHtml = marked.parse(text, { async: false }) as string;
+    return DOMPurify.sanitize(rawHtml);
+  }, [text]);
 
   useEffect(() => {
     if (!ref.current) return;
