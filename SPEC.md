@@ -7,10 +7,11 @@
 ## 1. Product Goal
 
 Build a lightweight, always-on-top desktop AI tutor designed to live quietly on the edge of a developer's or thinker's screen:
-- **Zero-friction sidekick**: Docks vertically along the left or right edge (`460×840`, min `360×540`), while expanding cleanly into a full landscape layout (`>= 860px` wide).
+- **Zero-friction sidekick**: Single-instance frameless window (`460×840`, min `360×540`) that docks vertically along the left or right edge and expands cleanly into a full landscape layout (`>= 860px` wide).
 - **Non-intrusive presence (Ghost Mode)**: Fades to a configurable idle opacity (`5%–100%`) when both unfocused and unhovered, and immediately wakes to active opacity (`40%–100%`) on **mouse enter OR OS window focus (`Alt+Tab`)**.
-- **Real-time depth & persona control**: Adjust reply length live per turn (`1=Terse` to `5=Deep Dive`), switch teaching personas (`Dev`, `Phil`, or custom JSON personas), and run interactive 1-question-at-a-time quizzes.
-- **Knowledge persistence**: Auto-fork unrelated tangents into separate tabs, preserve warm session history on disk, and export structured Markdown lesson notes with a self-updating `INDEX.md`.
+- **Streaming ACP engine & per-session concurrency**: Long-lived ACP JSON-RPC 2.0 backend with per-session runner queues, batched streaming events, code-enforced tool permissions, and one-shot CLI fallback.
+- **Real-time depth & persona control**: Adjust reply length live per turn (`1=Terse` to `5=Deep Dive`), let the model choose among teaching personas (`Dev`, `Phil`, or custom JSON personas) with word-boundary keyword fallback, and run interactive 1-question-at-a-time quizzes.
+- **Knowledge persistence & spaced repetition**: Auto-fork unrelated tangents onto fresh backend threads with one-click undo, persist atomic split sessions on disk, export session-owned Markdown lesson notes (merge-on-save), and schedule reviews on a spaced-repetition ladder.
 
 ---
 
@@ -18,7 +19,7 @@ Build a lightweight, always-on-top desktop AI tutor designed to live quietly on 
 
 If feeding this spec to an AI coding agent, use:
 
-> Build **Prof** using Go + Wails v2 (frameless Windows desktop app) and React + TypeScript + Vite + Tailwind CSS following every schema, UI row, protocol marker, and window behavior defined in Sections 3–8 of `SPEC.md`. Verify with `npm run build`, `go test ./...`, and `wails build`.
+> Build **Prof** using Go + Wails v2 (frameless Windows desktop app) and React + TypeScript + Vite + Tailwind CSS following every schema, UI row, engine/runner contract, safety guard, protocol marker, and window behavior defined in Sections 3–8 of `SPEC.md`. Verify with `npm run build`, `go test -count=1 ./...`, and `wails build -s`.
 
 ---
 
@@ -26,6 +27,8 @@ If feeding this spec to an AI coding agent, use:
 
 ### Desktop Window Chrome (`main.go`)
 - Frameless window (`460×840`, min `360×540`), docked `16px` from the active screen's left or right edge (`DockWindow`).
+- Enforce single-instance behavior via `options.SingleInstanceLock` (focusing/restoring the existing window on second launch).
+- Surface startup/store initialization errors via native `MessageBoxW` instead of ignoring constructor errors.
 - Dark default splash background (`#000000`) to avoid bright flashes on OLED displays.
 
 ### Vertical Stack (Top to Bottom)
@@ -47,19 +50,21 @@ If feeding this spec to an AI coding agent, use:
    - **Responsive Sidebar**:
      - Auto-opens when crossing `< 860px` → `>= 860px`; auto-closes when crossing `>= 860px` → `< 860px` (preserving manual toggles within either regime).
      - Below `720px`, renders as an overlay drawer (`z-30`) with translucent backdrop instead of squeezing the chat pane.
-     - Contains active sessions, collapsible archived sessions, searchable saved lessons (click to launch a review quiz), `INDEX.md` button, and `Folder` button.
+     - Contains active sessions (with pulsing amber indicator while generating), collapsible archived sessions, a **Due for review** section with badge when `reviews.json` has due lessons, searchable saved lessons (`Quiz` on click + `Resume` button + next review date), `INDEX.md` button, and `Folder` button.
    - **Chat Stream**:
-     - Optimistically appends the user's message immediately on submit plus a pulsing `"<Prof> is thinking..."` card (with inline `Stop` button) until the AI returns or is cancelled via `StopAsk()`.
-     - Pins `Correction corner` cards directly beneath the corresponding user message.
-     - Renders assistant Markdown with `marked`, `highlight.js`, zoomable `mermaid` diagrams (click to inspect in a modal), and `Quiz Score: X / Y` badges.
+     - Persists user + pending assistant messages immediately on `Ask()` (`AskAck`) and streams chunks/thoughts/tool chips/usage via Wails `prof:event` and `prof:done` events.
+     - Sanitizes half-written streaming protocol markers in the UI (`frontend/src/streaming.ts`: hold back incomplete `<!--`, strip `<!--prof...-->`, hide open ```` ```correction ```` fences, show `"📜 writing lesson note..."` for open `<<<LESSON`).
+     - Renders `note` entries (e.g., `"↳ moved to its own tab"` with `Undo` button), `Undo fork` banner on forked tabs, collapsible `Thinking notes`, tool chips (`🛡️ blocked: ...` on guard rejections), `Retry` button on failed turns, `Correction corner` cards pinned beneath user messages, `DOMPurify`-sanitized `marked` + `highlight.js` + strict (`securityLevel: 'strict'`) zoomable `mermaid` diagrams, and `Quiz Score: X / Y` badges with `Again` / `Good` / `Easy` override buttons.
    - **Composer**:
      - Persona dropdown (`Auto Prof` + loaded personas — **Dev** and **Phil** [Chidi Anagonye-inspired ethics & philosophy])
-     - Mode chips: `ELI5`, `Deeper`, `Diagram it`, `Example`, `Cheat sheet`, `Lab`, `Quiz`
-     - Multi-line textarea (`Enter` submits, `Shift+Enter` inserts newline), with Send morphing into a red `Stop` button while generating.
+     - `Aside` toggle (forces a manual forked tab via `Side()`), `Clip` button (`CF_UNICODETEXT` clipboard explain), and mode chips (`ELI5`, `Deeper`, `Diagram it`, `Example`, `Cheat sheet`, `Lab`, `Quiz`)
+     - Multi-line textarea (`Enter` submits, `Shift+Enter` inserts newline), with Send morphing into a red `Stop` button that cancels only the active session (`StopAsk(sessionId)`).
+   - **Settings Modal**:
+     - Read-only `Lessons Folder` path paired with a `"Choose..."` button invoking native `runtime.OpenDirectoryDialog` (`PickLessonsDir`), plus `"Restart AI Backend"` (`RestartBackend`).
 
 ---
 
-## 4. Ghost Mode & Window Behavior (`internal/window/ghost.go` + `App.tsx`)
+## 4. Ghost Mode & Window Behavior (`internal/window/` + `App.tsx`)
 
 - **HWND Lookup**: Enumerate top-level visible windows matching `os.Getpid()` (`EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisible`), falling back to `FindWindowW` by title. Never mutate another process's window.
 - **Opacity Engine**: Apply/remove `WS_EX_LAYERED` + `LWA_ALPHA` via `user32.dll`. Strip `WS_EX_LAYERED` at `>= 0.995` opacity for crisp native rendering. Smoothly interpolate opacity over ~130ms.
@@ -81,7 +86,9 @@ Custom thin scrollbars (`5px` standard, `3px` horizontal strips) and styled rang
 
 ---
 
-## 6. Data Schemas (`~/.prof-app/`)
+## 6. Data Schemas & Persistence (`~/.prof-app/`)
+
+All JSON writes use `writeAtomic` (write `<path>.tmp`, then `os.Rename`). Constructor/read errors on non-missing files fail loudly instead of silently resetting state.
 
 ### `settings.json`
 ```json
@@ -97,38 +104,59 @@ Custom thin scrollbars (`5px` standard, `3px` horizontal strips) and styled rang
   "effort": "",
   "autoFork": true,
   "defaultProfId": "auto",
-  "lessonsDir": "C:\\Notes\\lessons",
+  "lessonsDir": "~/Documents/Prof/lessons (or existing C:\\Notes\\lessons)",
   "dockSide": "right",
   "fontScale": 1.0,
   "replyLength": 3
 }
 ```
+- Defense in depth: `SaveSettings` preserves `prev.LessonsDir`; only `PickLessonsDir()` (`runtime.OpenDirectoryDialog`) changes `LessonsDir`.
 
 ### `profs.json`
-Array of personas with `id`, `name`, `title`, `accent`, `description`, `keywords[]`, and `systemHint`. `ProfStore.Detect(prompt)` scores case-insensitive keyword hits and defaults to the first persona (`dev`) on ties.
+Array of personas with `id`, `name`, `title`, `accent`, `description`, `keywords[]`, and `systemHint`. `ProfStore.Detect(prompt)` scores case-insensitive **word-boundary** keyword matches (`(?:^|[^a-z0-9_])kw(?:$|[^a-z0-9_])`) so substrings like `"go"` inside `"good"` never misfire.
 
-### `sessions.json`
-Array of `Session` objects (`id`, `title`, `profId`, `conversationId`, `tags[]`, `archived`, `createdAt`, `updatedAt`, `messages[]`), where each `Message` holds `id`, `role`, `content`, `corrections[]`, `review { score, of }`, and `timestamp`.
+### `sessions/index.json` & `sessions/<id>.json`
+- Split persistence: `sessions/index.json` holds `SessionMeta[]` (tab list/order without messages), and each `sessions/<id>.json` holds one full `Session` (`id`, `title`, `profId`, `conversationId`, `seed`, `primed`, `routeFrom`, `lessonSlug`, `tags[]`, `archived`, `createdAt`, `updatedAt`, `messages[]`).
+- Each `Message` holds `id`, `role` (`user` | `assistant` | `note`), `content`, `thought`, `corrections[]`, `tools[]` (`id`, `title`, `kind`, `status`, `verdict`), `review { score, of, quality }`, `error`, `forkId`, and `timestamp`.
+- Per-session mutexes protect concurrent tab turns; `Get()` returns a deep copy; legacy `sessions.json` is migrated cleanly on first load without deleting the legacy file.
+
+### `reviews.json` & Lessons (`<lessonsDir>/`)
+- `LessonStore.Read(slug)` validates `filepath.Base(slug) == slug` (rejecting `.`, `..`, empty, and separators).
+- First save allocates a unique slug (`<slug>`, `<slug>-2`, ...); re-saving from a session with `Session.LessonSlug` set updates that owned file (merge-on-save prompt includes the previous note).
+- `reviews.json` maps `slug -> { step, next (YYYY-MM-DD), history[] }` over ladder `[1, 3, 7, 16, 35, 90, 180]` days:
+  - First save schedules `today + 1`.
+  - `AutoQuality(score, of)`: `>= 0.9` → `easy` (`step + 2`), `>= 0.6` → `good` (`step + 1`), else `again` (`step = 0`).
+  - `RebuildIndex()` writes `INDEX.md` atomically with the populated `Next review` column.
 
 ---
 
-## 7. `[prof-app]` Wire Protocol (`internal/protocol/parser.go`)
+## 7. Engine, Concurrency, Safety Guard & `[prof-app]` Protocol
 
-Prompts are tagged with `[prof-app]` and must be piped via **stdin** to the AI backend (`agy --output-format json [--conversation <id>] [--model <id>] [--effort <level>]`) to avoid shell quote splitting.
+### Engine & Concurrency (`internal/ai/` + `runner.go`)
+- **`Engine` interface**: `Start`, `NewThread`, `LoadThread`, `Configure`, `Prompt`, `Cancel`, `OnEvent`, `Close`.
+  - **Primary (`ACP`)**: Long-lived `agy acp --sandbox --disable-telemetry` stdio JSON-RPC 2.0 client (`bufio.NewReaderSize(r, 1<<20)` with `ReadBytes('\n')`), warm spare thread, 3× retries on transient `session/new` & `session/load` errors, replay suppression during `session/load`, digest-seed fallback (`last ~12 messages`) if `session/load` fails after restart, and Windows `KILL_ON_JOB_CLOSE` Job Object cleanup.
+  - **Fallback (`AgyOneShot`)**: Spawns `agy --output-format json --sandbox [--conversation <id>] [--model <id>] [--effort <level>]` in `%TEMP%\prof-playground` (`cmd.WaitDelay = 3s` + Job Object) and scans from the last line / `json.Decoder` for `AgyResult`.
+- **Per-session runner**: `Ask()` persists user + pending assistant messages before any backend call, enqueues the turn on `runner[sessionID]`, and returns `AskAck` immediately. Chunks/thoughts batch every ~60ms over `runtime.EventsEmit(ctx, "prof:event", ...)` and finalize with `"prof:done"`. `StopAsk(sessionID)` clears the queue and cancels only that session.
+- **Safety Guard (`internal/ai/guard.go`)**: Handles ACP `session/request_permission` in Go — allows `read`/`search`/`fetch`/`think` and read-only `execute` commands, rejects `delete`, `edit`/`write`/`move`, destructive commands (`rm`, `del`, `Remove-Item`, `git push/clean/reset --hard`, `--force`, `DROP`/`TRUNCATE`/`DELETE FROM`, `reg delete`), and mutating demo commands (`mkdir`, `New-Item`, `git init/commit`, redirects, package installs).
+- **Daily Logs**: Append process start/exit, stderr lines, permission verdicts, and turn timings to `%LOCALAPPDATA%\prof\logs\prof-YYYY-MM-DD.log`.
 
-Every assistant response uses:
-1. Line 1 metadata: `<!--prof {"topic":"...","relation":"same|side|new","tags":["..."]}-->`
-   - If `relation` is `"side"` or `"new"`, `autoFork` is enabled, the session already has messages, and mode is not `Quiz`/`review`, fork the exchange into a new session tab (`new` re-runs persona detection).
-2. Optional corrections block: fenced ` ```correction ` block stripped from body and pinned below the user bubble.
-3. Diagrams: fenced ` ```mermaid ` blocks.
-4. Lesson export (when requested): `<<<LESSON\n...\nLESSON>>>` saved to `<lessonsDir>/<slug>.md` (never overwriting a different topic) and rebuilding `INDEX.md`.
-5. Quiz completion score: `<!--prof-review {"score":2,"of":3}-->` parsed into `Message.Review`.
+### `[prof-app]` Prompt & Markers (`skills/embed.go` + `internal/protocol/parser.go`)
+- Embed `skills/prof/SKILL.md` and `skills/prof/app-protocol.md` via `//go:embed`.
+- **Prime once per thread**: When `!sess.Primed` (first turn, fork, or resume), inline the embedded skill/protocol, available personas, and optional hidden `sess.Seed`. On subsequent turns, send only the thin `[prof-app]` header + `replyLength` directive + optional mode + `Student: <text>`.
+- Every assistant response is parsed authoritatively once in Go upon turn completion:
+  1. Metadata: `<!--prof {"topic":"...","relation":"same|side|new","tags":["..."],"prof":"dev|phil"}-->`
+     - On a session's first answer (or `relation == "new"`), adopt `Meta.Prof` if valid, else fall back to `ProfStore.Detect`.
+     - If `relation` is `"side"` or `"new"`, `autoFork` is enabled, the session already has prior messages, and mode is not `Quiz`/`review`, fork into a new tab with a **fresh** `ConversationID: ""`, `Primed: false`, `RouteFrom: parent.ID`, carried `Seed` context, and an undoable `"↳ moved to its own tab"` note in the parent.
+  2. Corrections: fenced ` ```correction ` blocks stripped from body and pinned below the user bubble.
+  3. Diagrams: fenced ` ```mermaid ` blocks.
+  4. Lesson export: `<<<LESSON\n...\nLESSON>>>` saved via `SaveForSession` and linked to `Session.LessonSlug`.
+  5. Quiz score: `<!--prof-review {"score":2,"of":3}-->` parsed into `Message.Review` and auto-graded into `reviews.json` if linked to a lesson.
 
 ---
 
 ## 8. Real-Time Reply Length Directives
 
-Every turn injects the active `replyLength` (`1–5`) into the prompt with an explicit *"Override any previous turn's length"* rule so sliding `Len` after turn 1 immediately governs turn 2 inside a resumed conversation:
+Every turn injects the active `replyLength` (`1–5`) into the prompt with an explicit *"override earlier turns"* rule so sliding `Len` after turn 1 immediately governs turn 2 inside a resumed conversation:
 - `1` (**Terse**): 2–4 crisp lines only, no tables/diagrams/labs.
 - `2` (**Brief**): Short core idea + 1 compact example/gotcha (< ~120 words).
 - `3` (**Balanced**): Standard structured Prof sections, concise.
