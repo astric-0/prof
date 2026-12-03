@@ -54,11 +54,11 @@ If feeding this spec to an AI coding agent, use:
    - **Chat Stream**:
      - Persists user + pending assistant messages immediately on `Ask()` (`AskAck`) and streams chunks/thoughts/tool chips/usage via Wails `prof:event` and `prof:done` events.
      - Sanitizes half-written streaming protocol markers in the UI (`frontend/src/streaming.ts`: hold back incomplete `<!--`, strip `<!--prof...-->`, hide open ```` ```correction ```` fences, show `"📜 writing lesson note..."` for open `<<<LESSON`).
-     - Renders `note` entries (e.g., `"↳ moved to its own tab"` with `Undo` button), `Undo fork` banner on forked tabs, collapsible `Thinking notes`, tool chips (`🛡️ blocked: ...` on guard rejections), `Retry` button on failed turns, `Correction corner` cards pinned beneath user messages, `DOMPurify`-sanitized `marked` + `highlight.js` + strict (`securityLevel: 'strict'`) zoomable `mermaid` diagrams, and `Quiz Score: X / Y` badges with `Again` / `Good` / `Easy` override buttons.
+     - Renders `note` entries (e.g., `"↳ moved to its own tab"` with `Undo` button), `Undo fork` banner on forked tabs, collapsible `Thinking notes`, tool chips (`🛡️ blocked: ...` on guard rejections), `Retry` button on failed turns, `Correction corner` cards pinned beneath user messages, `DOMPurify`-sanitized `marked` + `highlight.js` + strict (`securityLevel: 'strict'`) zoomable `mermaid` diagrams, and `Quiz Score: X / Y` badges with `Again` / `Good` / `Easy` idempotent override buttons.
    - **Composer**:
      - Persona dropdown (`Auto Prof` + loaded personas — **Dev** and **Phil** [Chidi Anagonye-inspired ethics & philosophy])
      - `Aside` toggle (forces a manual forked tab via `Side()`), `Clip` button (`CF_UNICODETEXT` clipboard explain), and mode chips (`ELI5`, `Deeper`, `Diagram it`, `Example`, `Cheat sheet`, `Lab`, `Quiz`)
-     - Multi-line textarea (`Enter` submits, `Shift+Enter` inserts newline), with Send morphing into a red `Stop` button that cancels only the active session (`StopAsk(sessionId)`).
+     - Multi-line textarea (`Enter` submits, `Shift+Enter` inserts newline), with Send morphing into a red `Stop` button that cancels only the active session (`StopAsk(sessionId)`), plus an engine status indicator (`ACP` vs `⚠ one-shot (guard off)`).
    - **Settings Modal**:
      - Read-only `Lessons Folder` path paired with a `"Choose..."` button invoking native `runtime.OpenDirectoryDialog` (`PickLessonsDir`), plus `"Restart AI Backend"` (`RestartBackend`).
 
@@ -126,6 +126,7 @@ Array of personas with `id`, `name`, `title`, `accent`, `description`, `keywords
 - `reviews.json` maps `slug -> { step, next (YYYY-MM-DD), history[] }` over ladder `[1, 3, 7, 16, 35, 90, 180]` days:
   - First save schedules `today + 1`.
   - `AutoQuality(score, of)`: `>= 0.9` → `easy` (`step + 2`), `>= 0.6` → `good` (`step + 1`), else `again` (`step = 0`).
+  - Auto-grade triggers only when `mode == "review"` (`ReviewLesson`); `GradeRecord` stores `source` (review session ID) and `stepBefore` so overrides or retries from the same session replace rather than stack.
   - `RebuildIndex()` writes `INDEX.md` atomically with the populated `Next review` column.
 
 ---
@@ -133,11 +134,11 @@ Array of personas with `id`, `name`, `title`, `accent`, `description`, `keywords
 ## 7. Engine, Concurrency, Safety Guard & `[prof-app]` Protocol
 
 ### Engine & Concurrency (`internal/ai/` + `runner.go`)
-- **`Engine` interface**: `Start`, `NewThread`, `LoadThread`, `Configure`, `Prompt`, `Cancel`, `OnEvent`, `Close`.
-  - **Primary (`ACP`)**: Long-lived `agy acp --sandbox --disable-telemetry` stdio JSON-RPC 2.0 client (`bufio.NewReaderSize(r, 1<<20)` with `ReadBytes('\n')`), warm spare thread, 3× retries on transient `session/new` & `session/load` errors, replay suppression during `session/load`, digest-seed fallback (`last ~12 messages`) if `session/load` fails after restart, and Windows `KILL_ON_JOB_CLOSE` Job Object cleanup.
-  - **Fallback (`AgyOneShot`)**: Spawns `agy --output-format json --sandbox [--conversation <id>] [--model <id>] [--effort <level>]` in `%TEMP%\prof-playground` (`cmd.WaitDelay = 3s` + Job Object) and scans from the last line / `json.Decoder` for `AgyResult`.
-- **Per-session runner**: `Ask()` persists user + pending assistant messages before any backend call, enqueues the turn on `runner[sessionID]`, and returns `AskAck` immediately. Chunks/thoughts batch every ~60ms over `runtime.EventsEmit(ctx, "prof:event", ...)` and finalize with `"prof:done"`. `StopAsk(sessionID)` clears the queue and cancels only that session.
-- **Safety Guard (`internal/ai/guard.go`)**: Handles ACP `session/request_permission` in Go — allows `read`/`search`/`fetch`/`think` and read-only `execute` commands, rejects `delete`, `edit`/`write`/`move`, destructive commands (`rm`, `del`, `Remove-Item`, `git push/clean/reset --hard`, `--force`, `DROP`/`TRUNCATE`/`DELETE FROM`, `reg delete`), and mutating demo commands (`mkdir`, `New-Item`, `git init/commit`, redirects, package installs).
+- **`Engine` interface**: `Start`, `IsLive`, `NewThread`, `LoadThread`, `Configure`, `Prompt`, `Cancel`, `OnEvent`, `Close`.
+  - **Primary (`ACP`)**: Long-lived `agy acp --sandbox --disable-telemetry` stdio JSON-RPC 2.0 client (`bufio.NewReaderSize(r, 1<<20)` with `ReadBytes('\n')`), `startAttempt` single-flight booting with an independent 30s timeout, in-memory `live` thread map guarded by process generation `gen` (reset on new process / EOF / `Close()` so `Session.Primed` stays persistent while `IsLive` tracks current process memory), warm spare thread, 3× retries on transient `session/new` & `session/load` errors, replay suppression during `session/load`, digest-seed fallback (`last ~12 messages`) if `session/load` fails after restart, and Windows `KILL_ON_JOB_CLOSE` Job Object cleanup.
+  - **Fallback (`AgyOneShot`)**: Spawns `agy --output-format json --sandbox --mode plan [--conversation <id>] [--model <id>] [--effort <level>]` in `%TEMP%\prof-playground` (`cmd.WaitDelay = 3s` + Job Object), exposes `LastConversationID(threadID)`, and scans from the last line / `json.Decoder` for `AgyResult`.
+- **Per-session runner**: `Ask()` persists user + pending assistant messages before any backend call, enqueues the turn on `runner[sessionID]`, and returns `AskAck` immediately. Events flow through an unbounded per-turn `eventQueue` (with a 1-slot coalescing `notify` doorbell and complete drain on `<-promptDone`), batching chunks/thoughts every ~60ms over `runtime.EventsEmit(ctx, "prof:event", ...)` and finalizing with `"prof:done"` (including `engineMode` and `warning`). `StopAsk(sessionID)` clears the queue and cancels only that session.
+- **Safety Guard (`internal/ai/guard.go`)**: Fail-closed read-only allowlist handling ACP `session/request_permission` in Go — caches `rawInput` per `ToolCallID` from `session/update`, inspects `commandFrom(rawInput)` without trusting `title` prose, allows only `read`/`search`/`fetch`/`think`/`switch_mode` and provably read-only commands (`CheckCommand`: safe verbs, benign redirects like `2>&1`/`>$null`, read-only `git`/`gh` subcommands without `-c`/`--output`/file-writing flags, version checks), and rejects everything else (`delete`, `edit`/`write`, method/static calls, redirects, path invocations, unknown kinds). `PickPermissionOption` never selects `allow_always` and never falls back to `options[0]`, returning `""` (`cancelled`) when no safe option exists.
 - **Daily Logs**: Append process start/exit, stderr lines, permission verdicts, and turn timings to `%LOCALAPPDATA%\prof\logs\prof-YYYY-MM-DD.log`.
 
 ### `[prof-app]` Prompt & Markers (`skills/embed.go` + `internal/protocol/parser.go`)
