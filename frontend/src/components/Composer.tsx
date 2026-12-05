@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { Prof } from '../types';
-import { Clipboard, GitBranch, Send, Square } from 'lucide-react';
+import { Bot, Clipboard, GitBranch, Send, Square } from 'lucide-react';
 
 interface ComposerProps {
   profs: Prof[];
@@ -13,9 +13,46 @@ interface ComposerProps {
   onStop: () => void;
   busy: boolean;
   engineMode?: string;
+  agentId?: string;
   agentName?: string;
   lastStats?: string;
 }
+
+/** Minimal 12x12 icon representing the active ACP backend. */
+const AcpIcon: React.FC<{ agentId?: string }> = ({ agentId }) => {
+  const id = (agentId || '').toLowerCase();
+  if (id === 'agy' || id.includes('antigravity')) {
+    return (
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2Z" />
+        <circle cx="12" cy="12" r="2" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (id.includes('claude')) {
+    return (
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+        <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4" />
+      </svg>
+    );
+  }
+  if (id.includes('copilot')) {
+    return (
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M4 13a8 8 0 0 1 16 0v3a2 2 0 0 1-2 2h-2l-1-3h-6l-1 3H6a2 2 0 0 1-2-2v-3Z" />
+        <path d="M9 11v2M15 11v2" />
+      </svg>
+    );
+  }
+  if (id.includes('gemini')) {
+    return (
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 2C12 7.5 16.5 12 22 12C16.5 12 12 16.5 12 22C12 16.5 7.5 12 2 12C7.5 12 12 7.5 12 2Z" />
+      </svg>
+    );
+  }
+  return <Bot size={12} aria-hidden="true" />;
+};
 
 function modesForProf(profId: string): string[] {
   const practiceMode =
@@ -34,6 +71,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onStop,
   busy,
   engineMode,
+  agentId,
   agentName,
   lastStats,
 }) => {
@@ -206,7 +244,13 @@ export const Composer: React.FC<ComposerProps> = ({
               ⚠ one-shot (guard off)
             </span>
           ) : engineMode === 'acp' ? (
-            <span className="opacity-70">· {agentName ? `${agentName} · ` : ''}ACP</span>
+            <span
+              className="inline-flex items-center opacity-75 hover:opacity-100 transition-opacity cursor-default"
+              title={agentName ? `${agentName} (ACP)` : 'ACP'}
+              aria-label={agentName ? `${agentName} (ACP)` : 'ACP'}
+            >
+              <AcpIcon agentId={agentId} />
+            </span>
           ) : null}
         </span>
         {lastStats && <span>{lastStats}</span>}

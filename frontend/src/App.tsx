@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { sanitizeStreamingDisplay } from './streaming';
 import type {
@@ -19,6 +19,7 @@ import { Composer } from './components/Composer';
 import { SettingsModal } from './components/SettingsModal';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import {
+  AlignLeft,
   ArrowLeftToLine,
   ArrowRightToLine,
   Award,
@@ -72,11 +73,35 @@ const LENGTH_SHORT: Record<number, string> = {
   5: 'Deep',
 };
 
+type TopBarItemId =
+  | 'quiz'
+  | 'save'
+  | 'ghost'
+  | 'len'
+  | 'model'
+  | 'dock'
+  | 'theme'
+  | 'settings';
+
+const TOP_BAR_ITEMS: TopBarItemId[] = [
+  'quiz',
+  'save',
+  'ghost',
+  'len',
+  'model',
+  'dock',
+  'theme',
+  'settings',
+];
+
 export function App() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [ghostPopoverOpen, setGhostPopoverOpen] = useState(false);
+  const [lenPopoverOpen, setLenPopoverOpen] = useState(false);
+  const [visibleTopCount, setVisibleTopCount] = useState<number>(TOP_BAR_ITEMS.length);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
@@ -109,7 +134,12 @@ export function App() {
   const [isGhosted, setIsGhosted] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const leftHeaderRef = useRef<HTMLDivElement>(null);
+  const measureItemsRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const ghostPopoverRef = useRef<HTMLDivElement>(null);
+  const lenPopoverRef = useRef<HTMLDivElement>(null);
   const fadeTimerRef = useRef<number | null>(null);
   const rampTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -237,16 +267,27 @@ export function App() {
     };
   }, [restoreVisibleOpacity, scheduleFadeIfInactive]);
 
-  // Close utility popover menu on click-away or Escape.
+  // Close utility popovers & overflow menu on click-away or Escape.
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !ghostPopoverOpen && !lenPopoverOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (menuOpen && menuRef.current && !menuRef.current.contains(target)) {
         setMenuOpen(false);
+      }
+      if (ghostPopoverOpen && ghostPopoverRef.current && !ghostPopoverRef.current.contains(target)) {
+        setGhostPopoverOpen(false);
+      }
+      if (lenPopoverOpen && lenPopoverRef.current && !lenPopoverRef.current.contains(target)) {
+        setLenPopoverOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+        setGhostPopoverOpen(false);
+        setLenPopoverOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -254,7 +295,7 @@ export function App() {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [menuOpen]);
+  }, [menuOpen, ghostPopoverOpen, lenPopoverOpen]);
 
   const loadAgents = useCallback(async () => {
     try {
@@ -686,6 +727,412 @@ export function App() {
     (currentAgentInfo ? `${currentAgentInfo.name} Default` : 'Default model');
   const canQuizOrSave = !activeBusy && !!activeSession && activeSession.messages.length > 0;
 
+  // Dynamically fit top-bar options into available header width; overflow items move into the three-dots menu.
+  useLayoutEffect(() => {
+    const computeVisible = () => {
+      const header = headerRef.current;
+      const measure = measureItemsRef.current;
+      if (!header || !measure) return;
+
+      const headerWidth = header.clientWidth;
+      const leftWidth = Math.min(leftHeaderRef.current?.scrollWidth || 120, 155);
+      const fixedRightWidth = 176; // Pin + '+' button + divider + window chrome + gaps/padding
+      const overflowBtnWidth = 28;
+      const available = headerWidth - leftWidth - fixedRightWidth;
+
+      const children = Array.from(measure.children) as HTMLElement[];
+      let used = 0;
+      let count = 0;
+      for (let i = 0; i < children.length; i++) {
+        const w = children[i].offsetWidth + 2;
+        const hasMoreAfter = i < children.length - 1;
+        const limit = hasMoreAfter ? available - overflowBtnWidth : available;
+        if (used + w <= limit) {
+          used += w;
+          count += 1;
+        } else {
+          break;
+        }
+      }
+      setVisibleTopCount(count);
+    };
+
+    computeVisible();
+    const ro = new ResizeObserver(computeVisible);
+    if (headerRef.current) ro.observe(headerRef.current);
+    return () => ro.disconnect();
+  }, [activeModelLabel, settings.ghostMode, settings.replyLength, settings.fontScale, isNarrow, activeProf?.name]);
+
+  const visibleTopItems = TOP_BAR_ITEMS.slice(0, visibleTopCount);
+  const overflowTopItems = TOP_BAR_ITEMS.slice(visibleTopCount);
+
+  const renderTopBarItem = (id: TopBarItemId, forMeasure = false) => {
+    switch (id) {
+      case 'quiz':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => handleSend('', 'Quiz')}
+            disabled={!canQuizOrSave}
+            className="p-1.5 rounded hover:opacity-75 disabled:opacity-35 shrink-0"
+            title="Quiz me on this session"
+          >
+            <GraduationCap size={13} />
+          </button>
+        );
+      case 'save':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => handleSend('Save this lesson.', 'save')}
+            disabled={!canQuizOrSave}
+            className="p-1.5 rounded hover:opacity-75 disabled:opacity-35 shrink-0"
+            title="Save lesson"
+          >
+            <Save size={13} />
+          </button>
+        );
+      case 'ghost':
+        return (
+          <div key={id} className="relative shrink-0" ref={forMeasure ? undefined : ghostPopoverRef}>
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setLenPopoverOpen(false);
+                setGhostPopoverOpen((o) => !o);
+              }}
+              className="flex items-center gap-1 px-1.5 py-1 rounded hover:opacity-80 text-[10px] font-medium"
+              style={{
+                background: settings.ghostMode ? 'rgba(217, 119, 6, 0.14)' : 'transparent',
+                color: settings.ghostMode ? '#f59e0b' : 'inherit',
+              }}
+              title={`Ghost Mode: ${settings.ghostMode ? 'ON' : 'OFF'} (click for opacity slider)`}
+              aria-expanded={!forMeasure && ghostPopoverOpen}
+            >
+              <Ghost size={12} />
+              <span>{settings.ghostMode ? 'ON' : 'OFF'}</span>
+            </button>
+            {!forMeasure && ghostPopoverOpen && (
+              <div
+                className="absolute right-0 top-full mt-1 w-52 rounded-lg border shadow-xl p-2.5 z-50 text-xs space-y-2"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-medium flex items-center gap-1.5">
+                    <Ghost size={12} /> Ghost Mode
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateSettings({ ...settings, ghostMode: !settings.ghostMode }, true)}
+                    className="px-2 py-0.5 rounded border text-[10px] font-mono"
+                    style={{
+                      background: settings.ghostMode ? 'rgba(217, 119, 6, 0.16)' : 'var(--bg-muted)',
+                      borderColor: settings.ghostMode ? '#d97706' : 'var(--border-main)',
+                      color: settings.ghostMode ? '#f59e0b' : 'var(--text-muted)',
+                    }}
+                  >
+                    {settings.ghostMode ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    <span>Idle opacity</span>
+                    <span className="font-mono">{Math.round(settings.ghostOpacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={5}
+                    max={100}
+                    step={1}
+                    value={Math.round(settings.ghostOpacity * 100)}
+                    onChange={(e) =>
+                      updateSettings({ ...settings, ghostOpacity: Number(e.target.value) / 100 })
+                    }
+                    className="w-full prof-slider"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      case 'len':
+        return (
+          <div key={id} className="relative shrink-0" ref={forMeasure ? undefined : lenPopoverRef}>
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setGhostPopoverOpen(false);
+                setLenPopoverOpen((o) => !o);
+              }}
+              className="flex items-center gap-1 px-1.5 py-1 rounded hover:opacity-80 text-[10px] font-medium"
+              title={`Reply length: ${LENGTH_SHORT[settings.replyLength || 3]} (click to adjust)`}
+              aria-expanded={!forMeasure && lenPopoverOpen}
+            >
+              <AlignLeft size={12} />
+              <span>{LENGTH_SHORT[settings.replyLength || 3]}</span>
+            </button>
+            {!forMeasure && lenPopoverOpen && (
+              <div
+                className="absolute right-0 top-full mt-1 w-52 rounded-lg border shadow-xl p-2.5 z-50 text-xs space-y-2"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-medium">Reply Length</span>
+                  <span className="text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
+                    {LENGTH_SHORT[settings.replyLength || 3]}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={5}
+                  step={1}
+                  value={settings.replyLength || 3}
+                  onChange={(e) =>
+                    updateSettings({ ...settings, replyLength: Number(e.target.value) })
+                  }
+                  className="w-full prof-slider"
+                />
+              </div>
+            )}
+          </div>
+        );
+      case 'model':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              loadAgents();
+              setSettingsOpen(true);
+            }}
+            className="flex items-center gap-1 px-1.5 py-1 rounded border truncate max-w-[115px] hover:opacity-85 text-[10px] shrink-0"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)', color: 'var(--text-main)' }}
+            title={`Active model: ${activeModelLabel} (click to change)`}
+          >
+            <Cpu size={10} className="shrink-0" style={{ color: 'var(--accent)' }} />
+            <span className="truncate">{activeModelLabel}</span>
+          </button>
+        );
+      case 'dock':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              const nextSide = settings.dockSide === 'right' ? 'left' : 'right';
+              updateSettings({ ...settings, dockSide: nextSide }, true);
+              api.dockWindow(nextSide);
+            }}
+            className="p-1.5 rounded hover:opacity-75 shrink-0"
+            title={`Docked ${settings.dockSide} — click to snap to opposite edge`}
+          >
+            {settings.dockSide === 'right' ? <ArrowLeftToLine size={13} /> : <ArrowRightToLine size={13} />}
+          </button>
+        );
+      case 'theme':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={cycleTheme}
+            className="p-1.5 rounded hover:opacity-75 shrink-0"
+            title={`Theme: ${settings.theme} (click to cycle)`}
+          >
+            {themeIcon()}
+          </button>
+        );
+      case 'settings':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              loadAgents();
+              setSettingsOpen(true);
+            }}
+            className="p-1.5 rounded hover:opacity-75 shrink-0"
+            title="Open Settings"
+          >
+            <SlidersHorizontal size={13} />
+          </button>
+        );
+    }
+  };
+
+  const renderOverflowMenuItem = (id: TopBarItemId) => {
+    switch (id) {
+      case 'quiz':
+        return (
+          <button
+            key={id}
+            type="button"
+            disabled={!canQuizOrSave}
+            onClick={() => {
+              setMenuOpen(false);
+              handleSend('', 'Quiz');
+            }}
+            className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 disabled:opacity-35 text-left"
+          >
+            <span className="flex items-center gap-2">
+              <GraduationCap size={13} /> Quiz Session
+            </span>
+          </button>
+        );
+      case 'save':
+        return (
+          <button
+            key={id}
+            type="button"
+            disabled={!canQuizOrSave}
+            onClick={() => {
+              setMenuOpen(false);
+              handleSend('Save this lesson.', 'save');
+            }}
+            className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 disabled:opacity-35 text-left"
+          >
+            <span className="flex items-center gap-2">
+              <Save size={13} /> Save Lesson
+            </span>
+          </button>
+        );
+      case 'ghost':
+        return (
+          <div key={id} className="px-3 py-1.5 space-y-1.5 border-y my-0.5" style={{ borderColor: 'var(--border-main)' }}>
+            <button
+              type="button"
+              onClick={() => updateSettings({ ...settings, ghostMode: !settings.ghostMode }, true)}
+              className="w-full flex items-center justify-between hover:opacity-80 text-left"
+            >
+              <span className="flex items-center gap-2">
+                <Ghost size={13} /> Ghost Mode
+              </span>
+              <span
+                className="text-[10px] font-mono"
+                style={{ color: settings.ghostMode ? '#d97706' : 'var(--text-muted)' }}
+              >
+                {settings.ghostMode ? 'ON' : 'OFF'}
+              </span>
+            </button>
+            <div className="flex items-center gap-2 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              <span className="shrink-0">Idle</span>
+              <input
+                type="range"
+                min={5}
+                max={100}
+                step={1}
+                value={Math.round(settings.ghostOpacity * 100)}
+                onChange={(e) =>
+                  updateSettings({ ...settings, ghostOpacity: Number(e.target.value) / 100 })
+                }
+                className="flex-1 prof-slider"
+              />
+              <span className="font-mono w-7 text-right">{Math.round(settings.ghostOpacity * 100)}%</span>
+            </div>
+          </div>
+        );
+      case 'len':
+        return (
+          <div key={id} className="px-3 py-1.5 space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="flex items-center gap-2">
+                <AlignLeft size={13} /> Length
+              </span>
+              <span className="text-[10px] font-medium" style={{ color: 'var(--accent)' }}>
+                {LENGTH_SHORT[settings.replyLength || 3]}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={1}
+              max={5}
+              step={1}
+              value={settings.replyLength || 3}
+              onChange={(e) =>
+                updateSettings({ ...settings, replyLength: Number(e.target.value) })
+              }
+              className="w-full prof-slider"
+            />
+          </div>
+        );
+      case 'model':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              loadAgents();
+              setSettingsOpen(true);
+            }}
+            className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:opacity-80 text-left"
+          >
+            <span className="flex items-center gap-2 shrink-0">
+              <Cpu size={13} style={{ color: 'var(--accent)' }} /> Model
+            </span>
+            <span className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+              {activeModelLabel}
+            </span>
+          </button>
+        );
+      case 'dock':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              const nextSide = settings.dockSide === 'right' ? 'left' : 'right';
+              updateSettings({ ...settings, dockSide: nextSide }, true);
+              api.dockWindow(nextSide);
+              setMenuOpen(false);
+            }}
+            className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 text-left"
+          >
+            <span className="flex items-center gap-2">
+              {settings.dockSide === 'right' ? <ArrowLeftToLine size={13} /> : <ArrowRightToLine size={13} />}
+              Snap {settings.dockSide === 'right' ? 'Left' : 'Right'}
+            </span>
+          </button>
+        );
+      case 'theme':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => cycleTheme()}
+            className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 text-left"
+          >
+            <span className="flex items-center gap-2">
+              {themeIcon()} Theme
+            </span>
+            <span className="text-[10px] capitalize" style={{ color: 'var(--text-muted)' }}>
+              {settings.theme}
+            </span>
+          </button>
+        );
+      case 'settings':
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              loadAgents();
+              setSettingsOpen(true);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-1.5 hover:opacity-80 text-left font-medium border-t mt-0.5 pt-1.5"
+            style={{ borderColor: 'var(--border-main)' }}
+          >
+            <SlidersHorizontal size={13} /> Settings...
+          </button>
+        );
+    }
+  };
+
   return (
     <div
       className="flex flex-col h-screen overflow-hidden border"
@@ -693,12 +1140,22 @@ export function App() {
       onMouseEnter={handlePointerEnter}
       onMouseLeave={handlePointerLeave}
     >
-      {/* Row 1: Slim Frameless Title / Utility Bar */}
+      {/* Row 1: Slim Frameless Title / Dynamic Utility Bar */}
       <header
-        className="drag-region flex items-center justify-between gap-2 px-2 py-1 border-b shrink-0"
+        ref={headerRef}
+        className="drag-region relative flex items-center justify-between gap-2 px-2 py-1 border-b shrink-0"
         style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-main)' }}
       >
-        <div className="no-drag flex items-center gap-1.5 min-w-0">
+        {/* Hidden measurement strip for dynamic overflow calculation */}
+        <div
+          ref={measureItemsRef}
+          aria-hidden="true"
+          className="absolute invisible pointer-events-none flex items-center gap-0.5 whitespace-nowrap"
+        >
+          {TOP_BAR_ITEMS.map((id) => renderTopBarItem(id, true))}
+        </div>
+
+        <div ref={leftHeaderRef} className="no-drag flex items-center gap-1.5 min-w-0">
           <button
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
@@ -722,73 +1179,31 @@ export function App() {
           </div>
         </div>
 
-        {/* Right Utilities + Window Chrome */}
+        {/* Right Utilities + Pin + Overflow + New Session + Window Chrome */}
         <div className="no-drag flex items-center gap-0.5 shrink-0">
-          {!isNarrow ? (
-            <>
-              <button
-                type="button"
-                onClick={() => handleSend('', 'Quiz')}
-                disabled={!canQuizOrSave}
-                className="p-1.5 rounded hover:opacity-75 disabled:opacity-35"
-                title="Quiz me on this session"
-              >
-                <GraduationCap size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSend('Save this lesson.', 'save')}
-                disabled={!canQuizOrSave}
-                className="p-1.5 rounded hover:opacity-75 disabled:opacity-35"
-                title="Save lesson"
-              >
-                <Save size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => updateSettings({ ...settings, ghostMode: !settings.ghostMode }, true)}
-                className="p-1.5 rounded hover:opacity-75"
-                style={{ color: settings.ghostMode ? '#d97706' : 'inherit' }}
-                title={`Ghost Mode: ${settings.ghostMode ? 'ON' : 'OFF'}`}
-              >
-                <Ghost size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => updateSettings({ ...settings, alwaysOnTop: !settings.alwaysOnTop }, true)}
-                className="p-1.5 rounded hover:opacity-75"
-                style={{ color: settings.alwaysOnTop ? '#d97706' : 'inherit' }}
-                title={`Always on Top: ${settings.alwaysOnTop ? 'ON' : 'OFF'}`}
-              >
-                <Pin size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={cycleTheme}
-                className="p-1.5 rounded hover:opacity-75"
-                title={`Theme: ${settings.theme} (click to cycle)`}
-              >
-                {themeIcon()}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  loadAgents();
-                  setSettingsOpen(true);
-                }}
-                className="p-1.5 rounded hover:opacity-75"
-                title="Open Settings"
-              >
-                <SlidersHorizontal size={13} />
-              </button>
-            </>
-          ) : (
+          {visibleTopItems.map((id) => renderTopBarItem(id))}
+
+          <button
+            type="button"
+            onClick={() => updateSettings({ ...settings, alwaysOnTop: !settings.alwaysOnTop }, true)}
+            className="p-1.5 rounded hover:opacity-75 shrink-0"
+            style={{ color: settings.alwaysOnTop ? '#d97706' : 'inherit' }}
+            title={`Always on Top: ${settings.alwaysOnTop ? 'ON' : 'OFF'}`}
+          >
+            <Pin size={13} />
+          </button>
+
+          {overflowTopItems.length > 0 && (
             <div className="relative" ref={menuRef}>
               <button
                 type="button"
-                onClick={() => setMenuOpen((o) => !o)}
+                onClick={() => {
+                  setGhostPopoverOpen(false);
+                  setLenPopoverOpen(false);
+                  setMenuOpen((o) => !o);
+                }}
                 className="p-1.5 rounded hover:opacity-75"
-                title="Actions & settings"
+                title="More options & settings"
                 aria-expanded={menuOpen}
               >
                 <MoreVertical size={14} />
@@ -796,100 +1211,23 @@ export function App() {
 
               {menuOpen && (
                 <div
-                  className="absolute right-0 top-full mt-1 w-48 rounded-lg border shadow-xl py-1 z-50 text-xs"
+                  className="absolute right-0 top-full mt-1 w-52 rounded-lg border shadow-xl py-1 z-50 text-xs"
                   style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
                 >
-                  <button
-                    type="button"
-                    disabled={!canQuizOrSave}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      handleSend('', 'Quiz');
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 disabled:opacity-35 text-left"
-                  >
-                    <span className="flex items-center gap-2">
-                      <GraduationCap size={13} /> Quiz Session
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canQuizOrSave}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      handleSend('Save this lesson.', 'save');
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 disabled:opacity-35 text-left"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Save size={13} /> Save Lesson
-                    </span>
-                  </button>
-                  <div className="my-1 border-t" style={{ borderColor: 'var(--border-main)' }} />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      updateSettings({ ...settings, ghostMode: !settings.ghostMode }, true);
-                      setMenuOpen(false);
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 text-left"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Ghost size={13} /> Ghost Mode
-                    </span>
-                    <span
-                      className="text-[10px] font-mono"
-                      style={{ color: settings.ghostMode ? '#d97706' : 'var(--text-muted)' }}
-                    >
-                      {settings.ghostMode ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      updateSettings({ ...settings, alwaysOnTop: !settings.alwaysOnTop }, true);
-                      setMenuOpen(false);
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 text-left"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Pin size={13} /> Always on Top
-                    </span>
-                    <span
-                      className="text-[10px] font-mono"
-                      style={{ color: settings.alwaysOnTop ? '#d97706' : 'var(--text-muted)' }}
-                    >
-                      {settings.alwaysOnTop ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => cycleTheme()}
-                    className="w-full flex items-center justify-between px-3 py-1.5 hover:opacity-80 text-left"
-                  >
-                    <span className="flex items-center gap-2">
-                      {themeIcon()} Theme
-                    </span>
-                    <span className="text-[10px] capitalize" style={{ color: 'var(--text-muted)' }}>
-                      {settings.theme}
-                    </span>
-                  </button>
-                  <div className="my-1 border-t" style={{ borderColor: 'var(--border-main)' }} />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      loadAgents();
-                      setSettingsOpen(true);
-                    }}
-                    className="w-full flex items-center gap-2 px-3 py-1.5 hover:opacity-80 text-left font-medium"
-                  >
-                    <SlidersHorizontal size={13} /> Settings...
-                  </button>
+                  {overflowTopItems.map((id) => renderOverflowMenuItem(id))}
                 </div>
               )}
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={handleNewTab}
+            className="p-1.5 rounded hover:opacity-75 shrink-0"
+            title="New session"
+          >
+            <Plus size={14} />
+          </button>
 
           <span className="mx-0.5 h-3.5 w-px" style={{ background: 'var(--border-main)' }} />
 
@@ -961,114 +1299,7 @@ export function App() {
             </div>
           );
         })}
-
-        <button
-          type="button"
-          onClick={handleNewTab}
-          className="p-1 rounded hover:opacity-75 shrink-0"
-          title="New session"
-        >
-          <Plus size={14} />
-        </button>
       </div>
-
-      {/* Row 3: Visibility & Length Control Bar */}
-      {settings.showVisibilityBar && (
-        <div
-          className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1 px-2.5 py-1.5 border-b text-[10px] shrink-0"
-          style={{ background: 'var(--bg-app)', borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
-        >
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <button
-              type="button"
-              onClick={() => updateSettings({ ...settings, ghostMode: !settings.ghostMode }, true)}
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded border font-medium shrink-0 transition"
-              style={{
-                background: settings.ghostMode ? 'rgba(217, 119, 6, 0.14)' : 'var(--bg-card)',
-                borderColor: settings.ghostMode ? '#d97706' : 'var(--border-main)',
-                color: settings.ghostMode ? '#f59e0b' : 'var(--text-muted)',
-              }}
-              title="Toggle Ghost Mode (fade when unfocused & cursor away)"
-            >
-              <Ghost size={10} />
-              <span>{settings.ghostMode ? 'Ghost ON' : 'Ghost OFF'}</span>
-            </button>
-
-            <div className="flex items-center gap-1.5 shrink-0" title="Idle opacity when unfocused & cursor away (5%–100%)">
-              <span>Idle</span>
-              <input
-                type="range"
-                min={5}
-                max={100}
-                step={1}
-                value={Math.round(settings.ghostOpacity * 100)}
-                onChange={(e) =>
-                  updateSettings({ ...settings, ghostOpacity: Number(e.target.value) / 100 })
-                }
-                className="w-14 prof-slider"
-              />
-              <span className="font-mono w-7 text-right">
-                {Math.round(settings.ghostOpacity * 100)}%
-              </span>
-            </div>
-
-            <div
-              className="flex items-center gap-1.5 shrink-0"
-              title="Reply length (applies on the very next reply)"
-            >
-              <span>Len</span>
-              <input
-                type="range"
-                min={1}
-                max={5}
-                step={1}
-                value={settings.replyLength || 3}
-                onChange={(e) =>
-                  updateSettings({ ...settings, replyLength: Number(e.target.value) })
-                }
-                className="w-14 prof-slider"
-              />
-              <span className="font-medium w-12 truncate" style={{ color: 'var(--text-main)' }}>
-                {LENGTH_SHORT[settings.replyLength || 3]}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => {
-                loadAgents();
-                setSettingsOpen(true);
-              }}
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded border truncate max-w-[130px] hover:opacity-85"
-              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)', color: 'var(--text-main)' }}
-              title={`Active model: ${activeModelLabel} (click to change)`}
-            >
-              <Cpu size={10} className="shrink-0" style={{ color: 'var(--accent)' }} />
-              <span className="truncate">{activeModelLabel}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                const nextSide = settings.dockSide === 'right' ? 'left' : 'right';
-                updateSettings({ ...settings, dockSide: nextSide }, true);
-                api.dockWindow(nextSide);
-              }}
-              className="p-1 rounded border hover:opacity-85 shrink-0"
-              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
-              title={`Docked ${settings.dockSide} — click to snap to opposite edge`}
-            >
-              {settings.dockSide === 'right' ? (
-                <ArrowLeftToLine size={10} />
-              ) : (
-                <ArrowRightToLine size={10} />
-              )}
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Main Content */}
       <div className="flex flex-1 min-h-0 relative">
@@ -1373,6 +1604,7 @@ export function App() {
             onStop={() => handleStop(activeId)}
             busy={activeBusy}
             engineMode={engineMode}
+            agentId={settings.agent}
             agentName={activeAgentName || currentAgentInfo?.name}
             lastStats={
               activeStream?.tokensUsed && activeStream?.contextSize
