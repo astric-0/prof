@@ -15,6 +15,7 @@ type fakeEngine struct {
 	loadCalls     int
 	newCalls      int
 	loadedThreads []string
+	closed        bool
 }
 
 func newFakeEngine() *fakeEngine {
@@ -39,7 +40,10 @@ func (f *fakeEngine) Configure(ctx context.Context, threadID, model, effort stri
 func (f *fakeEngine) Prompt(ctx context.Context, threadID, text string) (string, error)   { return "end_turn", nil }
 func (f *fakeEngine) Cancel(threadID string)                                              {}
 func (f *fakeEngine) OnEvent(func(ai.Event))                                              {}
-func (f *fakeEngine) Close() error                                                        { return nil }
+func (f *fakeEngine) Close() error {
+	f.closed = true
+	return nil
+}
 
 func TestEnsureThreadResumesPrimedSessionAfterRestart(t *testing.T) {
 	dataDir := t.TempDir()
@@ -138,4 +142,63 @@ func TestBuildPromptAutoSelectIncludesAllPersonasAndReflectMode(t *testing.T) {
 	if !strings.Contains(autoPrompt, "Mode: Reflect") {
 		t.Fatalf("expected Reflect mode directive, got:\n%s", autoPrompt)
 	}
+}
+
+func TestEnsureThreadResetsOnAgentSwitchWithDigestSeed(t *testing.T) {
+	dataDir := t.TempDir()
+	profs, err := store.NewProfStore(dataDir)
+	if err != nil {
+		t.Fatalf("NewProfStore failed: %v", err)
+	}
+	app := &App{profs: profs, cwd: t.TempDir()}
+
+	sess := store.Session{
+		ID:             "s-switch",
+		Title:          "Go Interfaces",
+		ProfID:         "dev",
+		AgentID:        "agy",
+		ConversationID: "agy-thread-99",
+		Primed:         true,
+		Messages: []store.Message{
+			{ID: "u1", Role: "user", Content: "How do interfaces work in Go?"},
+			{ID: "a1", Role: "assistant", Content: "Implicit satisfaction."},
+		},
+	}
+
+	fake := newFakeEngine()
+	eng, tid, useOneShot, err := app.ensureThreadForAgent(context.Background(), &sess, fake, "claude")
+	if err != nil || useOneShot || eng != fake {
+		t.Fatalf("unexpected ensureThreadForAgent result: eng=%v useOneShot=%v err=%v", eng, useOneShot, err)
+	}
+	if fake.loadCalls != 0 || fake.newCalls != 1 {
+		t.Fatalf("expected NewThread on agent switch without LoadThread, got load=%d new=%d", fake.loadCalls, fake.newCalls)
+	}
+	if tid != "new-thread" || sess.Primed {
+		t.Fatalf("expected new unprimed thread, got tid=%q primed=%v", tid, sess.Primed)
+	}
+	if !strings.Contains(sess.Seed, "agent-switched") || !strings.Contains(sess.Seed, "Implicit satisfaction") {
+		t.Fatalf("expected carried digest seed on agent switch, got %q", sess.Seed)
+	}
+}
+
+func TestHotSwapDefersCloseUntilInFlightTurnFinishes(t *testing.T) {
+	app := &App{}
+	oldFake := newFakeEngine()
+	app.activeEngine = &managedEngine{
+		agentID:   "agy",
+		agentName: "Antigravity",
+		engine:    oldFake,
+	}
+
+	me := app.acquireEngine()
+	app.swapEngine(store.Agent{ID: "gemini", Name: "Gemini CLI", Command: "gemini", Args: []string{"--acp"}})
+	if oldFake.closed {
+		t.Fatalf("expected old engine NOT to close while turn is in flight")
+	}
+
+	app.releaseEngine(me)
+	if !oldFake.closed {
+		t.Fatalf("expected old engine to close once in-flight turn finishes")
+	}
+	_ = app.currentEngine().Close()
 }

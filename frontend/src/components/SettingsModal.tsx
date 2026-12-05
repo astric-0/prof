@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import type { ModelInfo, Prof, Settings, ThemeMode } from '../types';
+import React, { useEffect, useState } from 'react';
+import type { AgentInfo, ModelInfo, Prof, Settings, ThemeMode } from '../types';
 import {
+  Bot,
   Cpu,
   Eye,
   FolderOpen,
@@ -15,6 +16,7 @@ import {
 
 interface SettingsModalProps {
   settings: Settings;
+  agents: AgentInfo[];
   models: ModelInfo[];
   profs: Prof[];
   loadingModels: boolean;
@@ -22,6 +24,7 @@ interface SettingsModalProps {
   onChange: (next: Settings) => void;
   onDockNow: (side: 'left' | 'right') => void;
   onOpenProfsFile: () => void;
+  onOpenAgentsFile: () => void;
   onOpenLessonsFolder: () => void;
   onPickLessonsDir: () => void;
   onRestartBackend: () => void;
@@ -58,6 +61,7 @@ const LENGTH_LABELS: Record<number, string> = {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
+  agents,
   models,
   profs,
   loadingModels,
@@ -65,6 +69,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChange,
   onDockNow,
   onOpenProfsFile,
+  onOpenAgentsFile,
   onOpenLessonsFolder,
   onPickLessonsDir,
   onRestartBackend,
@@ -74,8 +79,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     models.some((m) => m.id === settings.model) ? '' : settings.model,
   );
 
+  useEffect(() => {
+    setCustomModel(models.some((m) => m.id === settings.model) ? '' : settings.model);
+  }, [settings.agent, settings.model, models]);
+
+  const activeAgent = agents.find((a) => a.id === settings.agent) || agents[0];
+
   const patch = (partial: Partial<Settings>) => {
     onChange({ ...settings, ...partial });
+  };
+
+  const handleAgentChange = (nextAgentId: string) => {
+    const nextModelMap = {
+      ...(settings.agentModels || {}),
+      [settings.agent]: settings.model,
+    };
+    const nextModel = nextModelMap[nextAgentId] || '';
+    setCustomModel('');
+    patch({
+      agent: nextAgentId,
+      model: nextModel,
+      agentModels: nextModelMap,
+    });
   };
 
   const ToggleRow: React.FC<{
@@ -317,26 +342,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
-          {/* AI Model & Effort */}
+          {/* AI Agent, Model & Effort */}
           <section
             className="rounded-lg border p-3 space-y-2.5"
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                <Cpu size={12} /> Model &amp; Reasoning
+                <Cpu size={12} /> Agent &amp; Model
               </div>
-              <button
-                type="button"
-                onClick={onRefreshModels}
-                disabled={loadingModels}
-                className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded border hover:opacity-80 disabled:opacity-40"
-                style={{ borderColor: 'var(--border-main)', background: 'var(--bg-muted)' }}
-              >
-                <RefreshCw size={10} className={loadingModels ? 'animate-spin' : ''} />
-                Refresh
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onOpenAgentsFile}
+                  className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded border hover:opacity-80"
+                  style={{ borderColor: 'var(--border-main)', background: 'var(--bg-muted)' }}
+                  title="Configure built-in or custom ACP CLI agents in ~/.prof-app/agents.json"
+                >
+                  <Bot size={10} />
+                  Edit agents.json
+                </button>
+                <button
+                  type="button"
+                  onClick={onRefreshModels}
+                  disabled={loadingModels}
+                  className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded border hover:opacity-80 disabled:opacity-40"
+                  style={{ borderColor: 'var(--border-main)', background: 'var(--bg-muted)' }}
+                >
+                  <RefreshCw size={10} className={loadingModels ? 'animate-spin' : ''} />
+                  Refresh
+                </button>
+              </div>
             </div>
+
+            {agents.length > 0 && (
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium block">Active ACP Agent</label>
+                <select
+                  value={activeAgent?.id || settings.agent || 'agy'}
+                  onChange={(e) => handleAgentChange(e.target.value)}
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border outline-none"
+                  style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-main)' }}
+                >
+                  {agents.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.name} ({ag.command}){ag.available ? '' : ' — not on PATH'}
+                    </option>
+                  ))}
+                </select>
+                {activeAgent && (
+                  <div className="text-[10px] leading-snug" style={{ color: activeAgent.available ? 'var(--text-muted)' : '#f59e0b' }}>
+                    {activeAgent.available
+                      ? activeAgent.description || `${activeAgent.command} ${activeAgent.args.join(' ')}`
+                      : `Executable "${activeAgent.command}" was not found on PATH. Install it or edit agents.json.`}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-1">
               <label className="text-[11px] font-medium block">Active Model</label>
@@ -351,7 +413,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="w-full text-xs px-2.5 py-1.5 rounded-lg border outline-none"
                 style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-main)' }}
               >
-                <option value="">agy Default (system configured)</option>
+                <option value="">{activeAgent ? `${activeAgent.name} Default` : 'Agent Default'} (system configured)</option>
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name} ({m.id})
@@ -388,16 +450,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-0.5">
-              <span className="text-xs font-medium">Reasoning effort</span>
+              <div>
+                <span className="text-xs font-medium">Reasoning effort</span>
+                {activeAgent && !activeAgent.supportsEffort && (
+                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Not configured for {activeAgent.name}
+                  </div>
+                )}
+              </div>
               <div className="flex gap-1 flex-wrap justify-end">
                 {EFFORTS.map((ef) => {
                   const active = settings.effort === ef.id;
+                  const disabled = !!activeAgent && !activeAgent.supportsEffort;
                   return (
                     <button
                       key={ef.id || 'default'}
                       type="button"
+                      disabled={disabled}
                       onClick={() => patch({ effort: ef.id })}
-                      className="px-2 py-0.5 rounded text-[11px] border"
+                      className="px-2 py-0.5 rounded text-[11px] border disabled:opacity-40"
                       style={{
                         background: active ? 'var(--accent)' : 'var(--bg-muted)',
                         color: active ? '#ffffff' : 'var(--text-main)',

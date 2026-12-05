@@ -240,36 +240,8 @@ func AskAgyInDir(ctx context.Context, cwd string, prompt string, conversationID 
 	return ParseAgyResultJSON(stdout.String())
 }
 
-// ListModels queries `agy models` and falls back to built-in presets if unavailable.
-func ListModels(ctx context.Context) []ModelInfo {
-	cmd := exec.CommandContext(ctx, "agy", "models")
-	cmd.Dir = EnsurePlaygroundDir()
-	cmd.WaitDelay = 2 * time.Second
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-
-	if err := cmd.Run(); err == nil {
-		var models []ModelInfo
-		for _, line := range strings.Split(stdout.String(), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "Fetching") {
-				continue
-			}
-			parts := strings.SplitN(line, "\t", 2)
-			if len(parts) == 2 {
-				models = append(models, ModelInfo{
-					ID:   strings.TrimSpace(parts[0]),
-					Name: strings.TrimSpace(parts[1]),
-				})
-			}
-		}
-		if len(models) > 0 {
-			return models
-		}
-	}
-
+// DefaultAgyPresets returns built-in fallback models for the agy CLI.
+func DefaultAgyPresets() []ModelInfo {
 	return []ModelInfo{
 		{ID: "gemini-4-hydrogen-high", Name: "Gemini 4 Hydrogen (High)"},
 		{ID: "gemini-4-hydrogen-medium", Name: "Gemini 4 Hydrogen (Medium)"},
@@ -277,4 +249,70 @@ func ListModels(ctx context.Context) []ModelInfo {
 		{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6 (Thinking)"},
 		{ID: "claude-opus-4-6-thinking", Name: "Claude Opus 4.6 (Thinking)"},
 	}
+}
+
+// ParseModelListOutput extracts ModelInfo entries from tab-separated (`agy models`)
+// or unindented `id (Name)` (`gemini --list-models`) CLI stdout.
+func ParseModelListOutput(raw string) []ModelInfo {
+	var models []ModelInfo
+	seen := make(map[string]bool)
+	for _, rawLine := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if rawLine == "" || rawLine[0] == ' ' || rawLine[0] == '\t' {
+			continue
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "Fetching") || strings.HasPrefix(line, "Loaded ") || strings.HasSuffix(line, ":") {
+			continue
+		}
+		var id, name string
+		if parts := strings.SplitN(line, "\t", 2); len(parts) == 2 {
+			id = strings.TrimSpace(parts[0])
+			name = strings.TrimSpace(parts[1])
+		} else if idx := strings.Index(line, " ("); idx > 0 && strings.HasSuffix(line, ")") {
+			candID := strings.TrimSpace(line[:idx])
+			if !strings.ContainsAny(candID, " \t") {
+				id = candID
+				name = strings.TrimSpace(line[idx+2 : len(line)-1])
+			}
+		}
+		if id != "" && !seen[id] {
+			seen[id] = true
+			if name == "" {
+				name = id
+			}
+			models = append(models, ModelInfo{ID: id, Name: name})
+		}
+	}
+	return models
+}
+
+// ListModelsFromCommand queries an agent's model-listing CLI subcommand.
+func ListModelsFromCommand(ctx context.Context, command string, args []string) []ModelInfo {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return nil
+	}
+	bin := ResolveAgentCommand("", command)
+	if bin == "" {
+		bin = command
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = EnsurePlaygroundDir()
+	cmd.WaitDelay = 2 * time.Second
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return nil
+	}
+	return ParseModelListOutput(stdout.String())
+}
+
+// ListModels queries `agy models` and falls back to built-in presets if unavailable.
+func ListModels(ctx context.Context) []ModelInfo {
+	if models := ListModelsFromCommand(ctx, "agy", []string{"models"}); len(models) > 0 {
+		return models
+	}
+	return DefaultAgyPresets()
 }

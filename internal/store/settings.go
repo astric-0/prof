@@ -16,9 +16,11 @@ type Settings struct {
 	ActiveOpacity     float64 `json:"activeOpacity"`     // opacity when cursor is on window (0.40 - 1.00)
 	FadeDelayMs       int     `json:"fadeDelayMs"`       // ms to wait before fading after mouse leave
 	ShowVisibilityBar bool    `json:"showVisibilityBar"` // show compact visibility control strip
-	AlwaysOnTop       bool    `json:"alwaysOnTop"`       // pin above other windows
-	Model             string  `json:"model"`             // agy model override ("" = default)
-	Effort            string  `json:"effort"`            // "" | "low" | "medium" | "high" | "xhigh"
+	AlwaysOnTop       bool              `json:"alwaysOnTop"`       // pin above other windows
+	Agent             string            `json:"agent"`             // active ACP agent ID (default "agy")
+	Model             string            `json:"model"`             // active model override ("" = agent default)
+	AgentModels       map[string]string `json:"agentModels,omitempty"` // remembered model per agent ID
+	Effort            string            `json:"effort"`            // "" | "low" | "medium" | "high" | "xhigh"
 	AutoFork          bool    `json:"autoFork"`          // auto-create new tab when subject shifts
 	DefaultProfID     string  `json:"defaultProfId"`     // "auto" | "dev" | "phil"
 	LessonsDir        string  `json:"lessonsDir"`        // lesson save path
@@ -48,7 +50,9 @@ func DefaultSettings() Settings {
 		FadeDelayMs:       500,
 		ShowVisibilityBar: true,
 		AlwaysOnTop:       true,
+		Agent:             "agy",
 		Model:             "",
+		AgentModels:       map[string]string{},
 		Effort:            "",
 		AutoFork:          true,
 		DefaultProfID:     "auto",
@@ -110,6 +114,15 @@ func NewSettingsStore(dataDir string) (*SettingsStore, error) {
 	if s.current.DefaultProfID == "" {
 		s.current.DefaultProfID = d.DefaultProfID
 	}
+	if s.current.Agent == "" {
+		s.current.Agent = d.Agent
+	}
+	if s.current.AgentModels == nil {
+		s.current.AgentModels = make(map[string]string)
+	}
+	if s.current.Model != "" && s.current.AgentModels[s.current.Agent] == "" {
+		s.current.AgentModels[s.current.Agent] = s.current.Model
+	}
 	if s.current.ReplyLength < 1 || s.current.ReplyLength > 5 {
 		s.current.ReplyLength = d.ReplyLength
 	}
@@ -121,7 +134,14 @@ func NewSettingsStore(dataDir string) (*SettingsStore, error) {
 func (s *SettingsStore) Get() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.current
+	cp := s.current
+	if s.current.AgentModels != nil {
+		cp.AgentModels = make(map[string]string, len(s.current.AgentModels))
+		for k, v := range s.current.AgentModels {
+			cp.AgentModels[k] = v
+		}
+	}
+	return cp
 }
 
 // Save clamps and persists settings to disk atomically.
@@ -165,6 +185,21 @@ func (s *SettingsStore) Save(next Settings) error {
 	if next.ReplyLength > 5 {
 		next.ReplyLength = 5
 	}
+	if next.Agent == "" {
+		next.Agent = s.current.Agent
+		if next.Agent == "" {
+			next.Agent = "agy"
+		}
+	}
+	mergedModels := make(map[string]string, len(s.current.AgentModels)+len(next.AgentModels)+1)
+	for k, v := range s.current.AgentModels {
+		mergedModels[k] = v
+	}
+	for k, v := range next.AgentModels {
+		mergedModels[k] = v
+	}
+	mergedModels[next.Agent] = next.Model
+	next.AgentModels = mergedModels
 
 	s.current = next
 	b, err := json.MarshalIndent(next, "", "  ")

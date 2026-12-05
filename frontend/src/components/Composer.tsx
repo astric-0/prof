@@ -13,6 +13,7 @@ interface ComposerProps {
   onStop: () => void;
   busy: boolean;
   engineMode?: string;
+  agentName?: string;
   lastStats?: string;
 }
 
@@ -33,6 +34,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onStop,
   busy,
   engineMode,
+  agentName,
   lastStats,
 }) => {
   const [text, setText] = useState('');
@@ -204,7 +206,7 @@ export const Composer: React.FC<ComposerProps> = ({
               ⚠ one-shot (guard off)
             </span>
           ) : engineMode === 'acp' ? (
-            <span className="opacity-70">· ACP</span>
+            <span className="opacity-70">· {agentName ? `${agentName} · ` : ''}ACP</span>
           ) : null}
         </span>
         {lastStats && <span>{lastStats}</span>}

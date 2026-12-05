@@ -18,15 +18,21 @@ export function GetSettings():Promise<store.Settings>;
 
 export function GradeLesson(arg1:string,arg2:string,arg3:number,arg4:number,arg5:string):Promise<store.Review>;
 
+export function ListAgents():Promise<Array<main.AgentInfo>>;
+
 export function ListLessons():Promise<Array<store.Lesson>>;
 
 export function ListModels():Promise<Array<ai.ModelInfo>>;
+
+export function ListModelsForAgent(arg1:string):Promise<Array<ai.ModelInfo>>;
 
 export function ListProfs():Promise<Array<store.Prof>>;
 
 export function ListSessions():Promise<Array<store.Session>>;
 
 export function MinimizeWindow():Promise<void>;
+
+export function OpenAgentsFile():Promise<void>;
 
 export function OpenIndexFile():Promise<void>;
 

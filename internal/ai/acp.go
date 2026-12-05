@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -40,9 +41,58 @@ type startAttempt struct {
 
 var mcpPolicyNoiseRe = regexp.MustCompile(`(?i)\b\d+\s+mcp\s+servers?\s+blocked\s+by\s+policy\b[^\n]*\n?`)
 
-// ACP implements Engine over a long-lived `agy acp` stdio JSON-RPC 2.0 process.
+// ACPConfig parameterizes an ACP CLI backend (binary, flags, env, model discovery, effort option).
+type ACPConfig struct {
+	AgentID        string
+	AgentName      string
+	Command        string
+	Args           []string
+	Env            map[string]string
+	ModelsCommand  string
+	ModelsArgs     []string
+	EffortConfigID string
+	Presets        []ModelInfo
+}
+
+// DefaultAgyACPConfig returns the default ACP configuration for the `agy` CLI.
+func DefaultAgyACPConfig() ACPConfig {
+	return ACPConfig{
+		AgentID:        "agy",
+		AgentName:      "Antigravity",
+		Command:        "agy",
+		Args:           []string{"acp", "--sandbox", "--disable-telemetry"},
+		ModelsCommand:  "agy",
+		ModelsArgs:     []string{"models"},
+		EffortConfigID: "reasoning_effort",
+		Presets:        DefaultAgyPresets(),
+	}
+}
+
+// ResolveAgentCommand locates the executable for an agent on PATH, handling known aliases.
+func ResolveAgentCommand(agentID, command string) string {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return ""
+	}
+	if p, err := exec.LookPath(command); err == nil {
+		return p
+	}
+	if strings.EqualFold(agentID, "claude") {
+		for _, alt := range []string{"claude-agent-acp", "claude-code-acp"} {
+			if alt != command {
+				if p, err := exec.LookPath(alt); err == nil {
+					return p
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ACP implements Engine over a long-lived ACP stdio JSON-RPC 2.0 process.
 type ACP struct {
 	cwd        string
+	cfg        ACPConfig
 	logger     *logs.Logger
 	cmdFactory func() *exec.Cmd
 
@@ -76,11 +126,20 @@ type ACP struct {
 
 // NewACP creates a long-lived ACP Engine targeting `agy acp --sandbox --disable-telemetry`.
 func NewACP(cwd string, logger *logs.Logger) *ACP {
+	return NewACPWithConfig(cwd, DefaultAgyACPConfig(), logger)
+}
+
+// NewACPWithConfig creates a long-lived ACP Engine configured for any ACP-compliant CLI.
+func NewACPWithConfig(cwd string, cfg ACPConfig, logger *logs.Logger) *ACP {
 	if cwd == "" {
 		cwd = EnsurePlaygroundDir()
 	}
+	if strings.TrimSpace(cfg.Command) == "" {
+		cfg = DefaultAgyACPConfig()
+	}
 	return &ACP{
 		cwd:       cwd,
+		cfg:       cfg,
 		logger:    logger,
 		live:      make(map[string]bool),
 		threadCfg: make(map[string][2]string),
@@ -88,10 +147,21 @@ func NewACP(cwd string, logger *logs.Logger) *ACP {
 		suppress:  make(map[string]bool),
 		rawInputs: make(map[string]json.RawMessage),
 		cmdFactory: func() *exec.Cmd {
-			cmd := exec.Command("agy", "acp", "--sandbox", "--disable-telemetry")
+			bin := ResolveAgentCommand(cfg.AgentID, cfg.Command)
+			if bin == "" {
+				bin = cfg.Command
+			}
+			cmd := exec.Command(bin, cfg.Args...)
 			cmd.Dir = cwd
 			cmd.WaitDelay = 3 * time.Second
 			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			if len(cfg.Env) > 0 {
+				env := os.Environ()
+				for k, v := range cfg.Env {
+					env = append(env, k+"="+v)
+				}
+				cmd.Env = env
+			}
 			return cmd
 		},
 	}
@@ -209,9 +279,9 @@ func (c *ACP) spawnAndInitialize(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		job.close()
 		if c.logger != nil {
-			c.logger.Logf("acp start failed: %v", err)
+			c.logger.Logf("acp (%s) start failed: %v", c.cfg.Command, err)
 		}
-		return fmt.Errorf("start agy acp: %w", err)
+		return fmt.Errorf("start %s acp: %w", c.cfg.Command, err)
 	}
 	if job != nil && cmd.Process != nil {
 		_ = job.assignPID(cmd.Process.Pid)
@@ -468,6 +538,9 @@ func (c *ACP) newThreadDirectForGen(ctx context.Context, cwd string, gen uint64)
 		c.mu.Lock()
 		if c.gen == gen && c.cmd != nil {
 			c.live[out.SessionID] = true
+			if len(models) > 0 {
+				c.models = append([]ModelInfo(nil), models...)
+			}
 		}
 		c.mu.Unlock()
 	}
@@ -493,6 +566,48 @@ func (c *ACP) NewThread(ctx context.Context, cwd string) (string, []ModelInfo, e
 		return spare, models, nil
 	}
 	return c.newThreadDirect(ctx, cwd)
+}
+
+// ListModels returns available models from the configured CLI command, live ACP session
+// handshake, or fallback presets.
+func (c *ACP) ListModels(ctx context.Context) []ModelInfo {
+	if c.cfg.ModelsCommand != "" {
+		if models := ListModelsFromCommand(ctx, c.cfg.ModelsCommand, c.cfg.ModelsArgs); len(models) > 0 {
+			return models
+		}
+	}
+
+	c.mu.Lock()
+	cached := append([]ModelInfo(nil), c.models...)
+	c.mu.Unlock()
+	if len(cached) > 0 {
+		return cached
+	}
+
+	if err := c.Start(ctx); err == nil {
+		c.mu.Lock()
+		cached = append([]ModelInfo(nil), c.models...)
+		c.mu.Unlock()
+		if len(cached) > 0 {
+			return cached
+		}
+
+		if tid, models, err := c.newThreadDirect(ctx, c.cwd); err == nil {
+			c.mu.Lock()
+			if tid != "" && c.spareID == "" && c.cmd != nil {
+				c.spareID = tid
+			}
+			c.mu.Unlock()
+			if len(models) > 0 {
+				return models
+			}
+		}
+	}
+
+	if len(c.cfg.Presets) > 0 {
+		return append([]ModelInfo(nil), c.cfg.Presets...)
+	}
+	return nil
 }
 
 // LoadThread resumes a thread while suppressing replayed session/update events.
@@ -544,14 +659,14 @@ func (c *ACP) Configure(ctx context.Context, threadID, model, effort string) err
 			return err
 		}
 	}
-	if effort != "" && effort != prev[1] {
+	if effort != "" && effort != prev[1] && c.cfg.EffortConfigID != "" {
 		if _, err := c.call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": threadID,
-			"configId":  "reasoning_effort",
+			"configId":  c.cfg.EffortConfigID,
 			"value":     effort,
 		}); err != nil {
 			if c.logger != nil {
-				c.logger.Logf("acp set_config_option effort=%q ignored: %v", effort, err)
+				c.logger.Logf("acp set_config_option %s=%q ignored: %v", c.cfg.EffortConfigID, effort, err)
 			}
 		}
 	}
@@ -604,6 +719,7 @@ func (c *ACP) Close() error {
 	c.cmd = nil
 	c.job = nil
 	c.spareID = ""
+	c.models = nil
 	c.live = make(map[string]bool)
 	c.mu.Unlock()
 	c.startMu.Unlock()
