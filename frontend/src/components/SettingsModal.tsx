@@ -245,13 +245,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
 
             <ToggleRow
-              label="Show Visibility Control Bar"
-              hint="Quick opacity, ghost, pin, and dock strip under the top bar"
-              checked={settings.showVisibilityBar}
-              onToggle={(v) => patch({ showVisibilityBar: v })}
-            />
-
-            <ToggleRow
               label="Always on Top"
               hint="Keep Prof floating above editors and browsers"
               checked={settings.alwaysOnTop}
