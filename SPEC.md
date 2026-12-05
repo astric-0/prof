@@ -9,7 +9,7 @@
 Build a lightweight, always-on-top desktop AI tutor designed to live quietly on the edge of a developer's or thinker's screen:
 - **Zero-friction sidekick**: Single-instance frameless window (`460×840`, min `360×540`) that docks vertically along the left or right edge and expands cleanly into a full landscape layout (`>= 860px` wide).
 - **Non-intrusive presence (Ghost Mode)**: Fades to a configurable idle opacity (`5%–100%`) when both unfocused and unhovered, and immediately wakes to active opacity (`40%–100%`) on **mouse enter OR OS window focus (`Alt+Tab`)**.
-- **Streaming ACP engine & per-session concurrency**: Long-lived ACP JSON-RPC 2.0 backend with per-session runner queues, batched streaming events, code-enforced tool permissions, and one-shot CLI fallback.
+- **Multi-ACP streaming engine & per-session concurrency**: Long-lived, hot-swappable ACP JSON-RPC 2.0 backend (`agy`, `claude-code-acp` / `claude-agent-acp`, `copilot`, `gemini`, or custom CLIs in `~/.prof-app/agents.json`) with refcounted engine retirement, per-session runner queues, batched streaming events, code-enforced tool permissions, and `agy` one-shot CLI fallback.
 - **Real-time depth & persona control**: Adjust reply length live per turn (`1=Terse` to `5=Deep Dive`), let the model choose among teaching personas (`Dev`, `Phil`, or custom JSON personas) with word-boundary keyword fallback, and run interactive 1-question-at-a-time quizzes.
 - **Knowledge persistence & spaced repetition**: Auto-fork unrelated tangents onto fresh backend threads with one-click undo, persist atomic split sessions on disk, export session-owned Markdown lesson notes (merge-on-save), and schedule reviews on a spaced-repetition ladder.
 
@@ -44,7 +44,7 @@ If feeding this spec to an AI coding agent, use:
    - `Ghost ON/OFF` toggle pill
    - `Idle` opacity slider (`5%–100%`) with numeric `%` readout
    - `Len` reply-length slider (`1–5` snapped stops: `Terse`, `Brief`, `Balanced`, `Detailed`, `Deep`)
-   - Active Model pill (opens Settings)
+   - Active Agent/Model pill (opens Settings)
    - Quick Dock toggle (`Left` / `Right`)
 4. **Row 4 — Main Workspace (`Sidebar` + `Chat` + `Composer`)**
    - **Responsive Sidebar**:
@@ -56,11 +56,12 @@ If feeding this spec to an AI coding agent, use:
      - Sanitizes half-written streaming protocol markers in the UI (`frontend/src/streaming.ts`: hold back incomplete `<!--`, strip `<!--prof...-->`, hide open ```` ```correction ```` fences, show `"📜 writing lesson note..."` for open `<<<LESSON`).
      - Renders `note` entries (e.g., `"↳ moved to its own tab"` with `Undo` button), `Undo fork` banner on forked tabs, collapsible `Thinking notes`, tool chips (`🛡️ blocked: ...` on guard rejections), `Retry` button on failed turns, `Correction corner` cards pinned beneath user messages, `DOMPurify`-sanitized `marked` + `highlight.js` + strict (`securityLevel: 'strict'`) zoomable `mermaid` diagrams, and `Quiz Score: X / Y` badges with `Again` / `Good` / `Easy` idempotent override buttons.
    - **Composer**:
-     - Persona dropdown (`Auto Prof` + loaded personas — **Dev** and **Phil** [Chidi Anagonye-inspired ethics & philosophy])
-     - `Aside` toggle (forces a manual forked tab via `Side()`), `Clip` button (`CF_UNICODETEXT` clipboard explain), and mode chips (`ELI5`, `Deeper`, `Diagram it`, `Example`, `Cheat sheet`, `Lab`, `Quiz`)
-     - Multi-line textarea (`Enter` submits, `Shift+Enter` inserts newline), with Send morphing into a red `Stop` button that cancels only the active session (`StopAsk(sessionId)`), plus an engine status indicator (`ACP` vs `⚠ one-shot (guard off)`).
+     - Persona dropdown (`Auto Prof` + loaded personas — **Dev**, **Phil** [Chidi Anagonye-inspired ethics & philosophy], and **Ric** [poetics & lyrics])
+     - `Aside` toggle (forces a manual forked tab via `Side()`), `Clip` button (`CF_UNICODETEXT` clipboard explain), and persona-aware mode chips (`ELI5`, `Deeper`, `Diagram it`, `Example`, `Cheat sheet`, `Lab` / `Thought Exp.` / `Reflect`, `Quiz`)
+     - Multi-line textarea (`Enter` submits, `Shift+Enter` inserts newline), with Send morphing into a red `Stop` button that cancels only the active session (`StopAsk(sessionId)`), plus an engine status indicator (`<Agent> · ACP` vs `⚠ one-shot (guard off)`).
    - **Settings Modal**:
-     - Read-only `Lessons Folder` path paired with a `"Choose..."` button invoking native `runtime.OpenDirectoryDialog` (`PickLessonsDir`), plus `"Restart AI Backend"` (`RestartBackend`).
+     - **Agent & Model**: Active ACP Agent selector (`PATH` availability indicator + description), **Edit agents.json** button, **Refresh** button, Active Model dropdown (`<Agent> Default` + discovered/preset models + custom model ID input), and Reasoning effort controls (disabled with hint when agent `effortConfigId` is empty).
+     - Read-only `Lessons Folder` path paired with a `"Choose..."` button invoking native `runtime.OpenDirectoryDialog` (`PickLessonsDir`), `"Edit profs.json"`, `"Lessons Folder"`, and `"Restart AI Backend"` (`RestartBackend`).
 
 ---
 
@@ -100,7 +101,9 @@ All JSON writes use `writeAtomic` (write `<path>.tmp`, then `os.Rename`). Constr
   "fadeDelayMs": 500,
   "showVisibilityBar": true,
   "alwaysOnTop": true,
+  "agent": "agy",
   "model": "",
+  "agentModels": {},
   "effort": "",
   "autoFork": true,
   "defaultProfId": "auto",
@@ -112,11 +115,14 @@ All JSON writes use `writeAtomic` (write `<path>.tmp`, then `os.Rename`). Constr
 ```
 - Defense in depth: `SaveSettings` preserves `prev.LessonsDir`; only `PickLessonsDir()` (`runtime.OpenDirectoryDialog`) changes `LessonsDir`.
 
+### `agents.json`
+Array of ACP agent definitions (`id`, `name`, `description`, `command`, `args[]`, optional `env{}`, `modelsCommand`, `modelsArgs[]`, `effortConfigId`, `presets[]`). Seeded on first run with `agy`, `claude` (`claude-code-acp` / `claude-agent-acp`), `copilot`, and `gemini`. `AgentStore.Reload()` re-reads edits without restarting the app, and `ResolveAgentCommand()` locates executables on `PATH` (resolving `claude-agent-acp` / `claude-code-acp` aliases for `claude`).
+
 ### `profs.json`
 Array of personas with `id`, `name`, `title`, `accent`, `description`, `keywords[]`, and `systemHint`. `ProfStore.Detect(prompt)` scores case-insensitive **word-boundary** keyword matches (`(?:^|[^a-z0-9_])kw(?:$|[^a-z0-9_])`) so substrings like `"go"` inside `"good"` never misfire.
 
 ### `sessions/index.json` & `sessions/<id>.json`
-- Split persistence: `sessions/index.json` holds `SessionMeta[]` (tab list/order without messages), and each `sessions/<id>.json` holds one full `Session` (`id`, `title`, `profId`, `conversationId`, `seed`, `primed`, `routeFrom`, `lessonSlug`, `tags[]`, `archived`, `createdAt`, `updatedAt`, `messages[]`).
+- Split persistence: `sessions/index.json` holds `SessionMeta[]` (tab list/order without messages), and each `sessions/<id>.json` holds one full `Session` (`id`, `title`, `profId`, `agentId`, `conversationId`, `seed`, `primed`, `routeFrom`, `lessonSlug`, `tags[]`, `archived`, `createdAt`, `updatedAt`, `messages[]`).
 - Each `Message` holds `id`, `role` (`user` | `assistant` | `note`), `content`, `thought`, `corrections[]`, `tools[]` (`id`, `title`, `kind`, `status`, `verdict`), `review { score, of, quality }`, `error`, `forkId`, and `timestamp`.
 - Per-session mutexes protect concurrent tab turns; `Get()` returns a deep copy; legacy `sessions.json` is migrated cleanly on first load without deleting the legacy file.
 
@@ -134,10 +140,11 @@ Array of personas with `id`, `name`, `title`, `accent`, `description`, `keywords
 ## 7. Engine, Concurrency, Safety Guard & `[prof-app]` Protocol
 
 ### Engine & Concurrency (`internal/ai/` + `runner.go`)
-- **`Engine` interface**: `Start`, `IsLive`, `NewThread`, `LoadThread`, `Configure`, `Prompt`, `Cancel`, `OnEvent`, `Close`.
-  - **Primary (`ACP`)**: Long-lived `agy acp --sandbox --disable-telemetry` stdio JSON-RPC 2.0 client (`bufio.NewReaderSize(r, 1<<20)` with `ReadBytes('\n')`), `startAttempt` single-flight booting with an independent 30s timeout, in-memory `live` thread map guarded by process generation `gen` (reset on new process / EOF / `Close()` so `Session.Primed` stays persistent while `IsLive` tracks current process memory), warm spare thread, 3× retries on transient `session/new` & `session/load` errors, replay suppression during `session/load`, digest-seed fallback (`last ~12 messages`) if `session/load` fails after restart, and Windows `KILL_ON_JOB_CLOSE` Job Object cleanup.
-  - **Fallback (`AgyOneShot`)**: Spawns `agy --output-format json --sandbox --mode plan [--conversation <id>] [--model <id>] [--effort <level>]` in `%TEMP%\prof-playground` (`cmd.WaitDelay = 3s` + Job Object), exposes `LastConversationID(threadID)`, and scans from the last line / `json.Decoder` for `AgyResult`.
-- **Per-session runner**: `Ask()` persists user + pending assistant messages before any backend call, enqueues the turn on `runner[sessionID]`, and returns `AskAck` immediately. Events flow through an unbounded per-turn `eventQueue` (with a 1-slot coalescing `notify` doorbell and complete drain on `<-promptDone`), batching chunks/thoughts every ~60ms over `runtime.EventsEmit(ctx, "prof:event", ...)` and finalizing with `"prof:done"` (including `engineMode` and `warning`). `StopAsk(sessionID)` clears the queue and cancels only that session.
+- **`Engine` interface**: `Start`, `IsLive`, `NewThread`, `LoadThread`, `Configure`, `Prompt`, `Cancel`, `OnEvent`, `Close`, plus optional `ModelLister` and `ThreadIDResolver` interfaces.
+  - **Primary (`ACP` via `ACPConfig`)**: Long-lived stdio JSON-RPC 2.0 client (`bufio.NewReaderSize(r, 1<<20)` with `ReadBytes('\n')`) driven by the active `agents.json` entry (`command`, `args`, `env`, `effortConfigId`), `startAttempt` single-flight booting with an independent 30s timeout, in-memory `live` thread map guarded by process generation `gen`, warm spare thread, 3× retries on transient `session/new` & `session/load` errors, replay suppression during `session/load`, model discovery (`ModelsCommand` via `ParseModelListOutput`, live ACP `session/new` `availableModels`, or `Presets`), digest-seed fallback (`last ~12 messages`) when `session/load` fails or when a session switches agents (`ensureThreadForAgent`), and Windows `KILL_ON_JOB_CLOSE` Job Object cleanup.
+  - **Hot-Swap Lifecycle (`app.go`)**: `managedEngine` refcounts active turns (`acquireEngine` / `releaseEngine`). Changing `settings.Agent` calls `swapEngine()` to start the new ACP engine immediately while deferring `Close()` on the retired engine until its in-flight turns complete.
+  - **Fallback (`AgyOneShot`)**: Used when the active agent is `agy`; spawns `agy --output-format json --sandbox --mode plan [--conversation <id>] [--model <id>] [--effort <level>]` in `%TEMP%\prof-playground` (`cmd.WaitDelay = 3s` + Job Object), implements `ThreadIDResolver.LastConversationID(threadID)`, and scans from the last line / `json.Decoder` for `AgyResult`.
+- **Per-session runner**: `Ask()` persists user + pending assistant messages before any backend call, enqueues the turn on `runner[sessionID]`, and returns `AskAck` immediately. Events flow through an unbounded per-turn `eventQueue` (with a 1-slot coalescing `notify` doorbell and complete drain on `<-promptDone`), batching chunks/thoughts every ~60ms over `runtime.EventsEmit(ctx, "prof:event", ...)` and finalizing with `"prof:done"` (including `engineMode`, `agentId`, `agentName`, and `warning`). `StopAsk(sessionID)` clears the queue and cancels only that session.
 - **Safety Guard (`internal/ai/guard.go`)**: Fail-closed read-only allowlist handling ACP `session/request_permission` in Go — caches `rawInput` per `ToolCallID` from `session/update`, inspects `commandFrom(rawInput)` without trusting `title` prose, allows only `read`/`search`/`fetch`/`think`/`switch_mode` and provably read-only commands (`CheckCommand`: safe verbs, benign redirects like `2>&1`/`>$null`, read-only `git`/`gh` subcommands without `-c`/`--output`/file-writing flags, version checks), and rejects everything else (`delete`, `edit`/`write`, method/static calls, redirects, path invocations, unknown kinds). `PickPermissionOption` never selects `allow_always` and never falls back to `options[0]`, returning `""` (`cancelled`) when no safe option exists.
 - **Daily Logs**: Append process start/exit, stderr lines, permission verdicts, and turn timings to `%LOCALAPPDATA%\prof\logs\prof-YYYY-MM-DD.log`.
 
