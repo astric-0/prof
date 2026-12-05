@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+### Added
+- **Ric (`Poetics & Lyrics Professor`)**: Added `ric` persona (`#e11d48`) for philosophical, sentence-by-sentence, and whole-song lyrics analysis, abstract metaphor readings, strict lyric-grounding, and opt-in **Personal Mirror** inquiry (`Reflect` mode).
+- **Persona-Aware Composer**: Swapped the practice chip dynamically per persona (`Lab` for Dev, `Thought Exp.` for Phil, `Reflect` for Ric) and tinted active controls with the selected persona's accent color.
+
+### Fixed
+- **Mermaid SVG Labels**: Disabled `htmlLabels` (`htmlLabels: false`) in `MarkdownView` so Mermaid renders pure SVG `<text>`/`<tspan>` labels instead of `<foreignObject>` HTML stripped by `DOMPurify`.
+- **Safe `profs.json` Default Merge**: Merged missing built-in personas on startup without overwriting existing user customizations.
+- **Unbiased `Auto` Turn-1 Priming**: Exposed all personas' hints on ambiguous turn-1 prompts instead of defaulting priming to `dev`.
+
+### Changed
+- Synced embedded `skills/prof/` (`SKILL.md`, `app-protocol.md`) with Ric, `Reflect`, and non-code lesson saving guidance.
+
 ## [0.3.0] - 2026-12-02
 
 ### Fixed
@@ -46,7 +60,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Quiz Mode & Lesson Notes**: 1-question-at-a-time 3-question interactive session quizzes with score badges, Mermaid diagrams with zoom modal, Correction corner cards, and Markdown lesson export with `INDEX.md`.
 - **Stop Generation & Agent-Agnostic Docs**: Cancel active AI responses (`StopAsk`), plus `README.md`, `SPEC.md`, `AGENTS.md`, `.github/copilot-instructions.md`, and bundled `skills/prof/`.
 
-[Unreleased]: https://github.com/astric-0/prof/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/astric-0/prof/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/astric-0/prof/releases/tag/v0.4.0
 [0.3.0]: https://github.com/astric-0/prof/releases/tag/v0.3.0
 [0.2.0]: https://github.com/astric-0/prof/releases/tag/v0.2.0
 [0.1.0]: https://github.com/astric-0/prof/releases/tag/v0.1.0
