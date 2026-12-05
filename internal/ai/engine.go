@@ -54,6 +54,17 @@ type Engine interface {
 	Close() error
 }
 
+// ModelLister is optionally implemented by engines that expose selectable models.
+type ModelLister interface {
+	ListModels(ctx context.Context) []ModelInfo
+}
+
+// ThreadIDResolver is optionally implemented by engines whose backend assigns an external
+// conversation ID after a turn completes (e.g. one-shot CLIs).
+type ThreadIDResolver interface {
+	LastConversationID(threadID string) string
+}
+
 // EnsurePlaygroundDir creates and returns the isolated scratch directory for agent commands.
 func EnsurePlaygroundDir() string {
 	dir := filepath.Join(os.TempDir(), "prof-playground")

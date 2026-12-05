@@ -31,7 +31,14 @@ func TestACPHelperProcess(t *testing.T) {
 		case "initialize":
 			result = map[string]any{"protocolVersion": 1}
 		case "session/new":
-			result = map[string]any{"sessionId": "fake-thread-1"}
+			result = map[string]any{
+				"sessionId": "fake-thread-1",
+				"models": map[string]any{
+					"availableModels": []map[string]string{
+						{"modelId": "acp-model-1", "name": "ACP Model 1"},
+					},
+				},
+			}
 		case "session/load":
 			result = map[string]any{}
 		}
@@ -108,5 +115,38 @@ func TestACPDispatchUpdateCachesRawInputForPermission(t *testing.T) {
 	c.dispatchUpdate(json.RawMessage(doneUpd))
 	if got := c.lookupRawInput("tc-1"); got != nil {
 		t.Fatalf("expected cached rawInput to be evicted on completion, got %s", string(got))
+	}
+}
+
+func TestParseModelListOutputFormats(t *testing.T) {
+	agyOut := "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\nclaude-sonnet-4-6\tClaude Sonnet 4.6\n"
+	agyModels := ParseModelListOutput(agyOut)
+	if len(agyModels) != 2 || agyModels[0].ID != "gemini-4-hydrogen-high" || agyModels[1].Name != "Claude Sonnet 4.6" {
+		t.Fatalf("unexpected agy models: %+v", agyModels)
+	}
+
+	geminiOut := "Loaded cached credentials.\nAvailable Gemini Models:\n\nauto (Auto)\n  Description: Best model\n  Context limit: 1000\n\ngemini-2.5-pro (gemini-2.5-pro)\n  Context limit: 1000\n"
+	gemModels := ParseModelListOutput(geminiOut)
+	if len(gemModels) != 2 || gemModels[0].ID != "auto" || gemModels[0].Name != "Auto" || gemModels[1].ID != "gemini-2.5-pro" {
+		t.Fatalf("unexpected gemini models: %+v", gemModels)
+	}
+}
+
+func TestACPListModelsFromSessionNew(t *testing.T) {
+	c := NewACPWithConfig(t.TempDir(), ACPConfig{
+		AgentID:   "custom",
+		AgentName: "Custom",
+		Command:   "custom-acp",
+	}, nil)
+	c.cmdFactory = func() *exec.Cmd {
+		cmd := exec.Command(os.Args[0], "-test.run=TestACPHelperProcess")
+		cmd.Env = append(os.Environ(), "GO_WANT_ACP_HELPER=1")
+		return cmd
+	}
+	defer c.Close()
+
+	models := c.ListModels(context.Background())
+	if len(models) != 1 || models[0].ID != "acp-model-1" || models[0].Name != "ACP Model 1" {
+		t.Fatalf("expected models from ACP session/new, got %+v", models)
 	}
 }

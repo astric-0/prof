@@ -19,6 +19,52 @@ export namespace ai {
 
 export namespace main {
 	
+	export class AgentInfo {
+	    id: string;
+	    name: string;
+	    description?: string;
+	    command: string;
+	    args: string[];
+	    available: boolean;
+	    resolvedPath?: string;
+	    supportsEffort: boolean;
+	    presets?: store.AgentModel[];
+	
+	    static createFrom(source: any = {}) {
+	        return new AgentInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.description = source["description"];
+	        this.command = source["command"];
+	        this.args = source["args"];
+	        this.available = source["available"];
+	        this.resolvedPath = source["resolvedPath"];
+	        this.supportsEffort = source["supportsEffort"];
+	        this.presets = this.convertValues(source["presets"], store.AgentModel);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class AskAck {
 	    sessionId: string;
 	    userId: string;
@@ -114,6 +160,20 @@ export namespace main {
 
 export namespace store {
 	
+	export class AgentModel {
+	    id: string;
+	    name: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new AgentModel(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	    }
+	}
 	export class GradeRecord {
 	    date: string;
 	    quality: string;
@@ -309,6 +369,7 @@ export namespace store {
 	    id: string;
 	    title: string;
 	    profId: string;
+	    agentId?: string;
 	    conversationId?: string;
 	    seed?: string;
 	    primed: boolean;
@@ -329,6 +390,7 @@ export namespace store {
 	        this.id = source["id"];
 	        this.title = source["title"];
 	        this.profId = source["profId"];
+	        this.agentId = source["agentId"];
 	        this.conversationId = source["conversationId"];
 	        this.seed = source["seed"];
 	        this.primed = source["primed"];
@@ -367,7 +429,9 @@ export namespace store {
 	    fadeDelayMs: number;
 	    showVisibilityBar: boolean;
 	    alwaysOnTop: boolean;
+	    agent: string;
 	    model: string;
+	    agentModels?: Record<string, string>;
 	    effort: string;
 	    autoFork: boolean;
 	    defaultProfId: string;
@@ -389,7 +453,9 @@ export namespace store {
 	        this.fadeDelayMs = source["fadeDelayMs"];
 	        this.showVisibilityBar = source["showVisibilityBar"];
 	        this.alwaysOnTop = source["alwaysOnTop"];
+	        this.agent = source["agent"];
 	        this.model = source["model"];
+	        this.agentModels = source["agentModels"];
 	        this.effort = source["effort"];
 	        this.autoFork = source["autoFork"];
 	        this.defaultProfId = source["defaultProfId"];

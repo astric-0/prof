@@ -1,4 +1,5 @@
 import type {
+  AgentInfo,
   AskAck,
   AskRequest,
   Lesson,
@@ -17,7 +18,11 @@ function getApp(): any {
 export const api = {
   listProfs: (): Promise<Prof[]> => getApp().ListProfs(),
   openProfsFile: (): Promise<void> => getApp().OpenProfsFile(),
+  listAgents: (): Promise<AgentInfo[]> => getApp().ListAgents(),
+  openAgentsFile: (): Promise<void> => getApp().OpenAgentsFile(),
   listModels: (): Promise<ModelInfo[]> => getApp().ListModels(),
+  listModelsForAgent: (agentId: string): Promise<ModelInfo[]> =>
+    getApp().ListModelsForAgent(agentId),
   listSessions: (): Promise<Session[]> => getApp().ListSessions(),
   createSession: (title: string, profId: string): Promise<Session> =>
     getApp().CreateSession(title, profId),

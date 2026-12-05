@@ -30,13 +30,14 @@ type App struct {
 	cwd      string
 	logger   *logs.Logger
 	profs    *store.ProfStore
+	agents   *store.AgentStore
 	sessions *store.SessionStore
 	lessons  *store.LessonStore
 	settings *store.SettingsStore
 
-	engineMu sync.Mutex
-	engine   ai.Engine
-	fallback *ai.AgyOneShot
+	engineMu     sync.Mutex
+	activeEngine *managedEngine
+	fallback     ai.Engine
 
 	hwndOnce sync.Mutex
 	hwnd     uintptr
@@ -46,6 +47,27 @@ type App struct {
 
 	threadMu      sync.Mutex
 	threadSession map[string]string // backend threadID -> sessionID
+}
+
+type managedEngine struct {
+	agentID   string
+	agentName string
+	engine    ai.Engine
+	inFlight  int
+	retired   bool
+}
+
+// AgentInfo describes an ACP agent preset/custom entry for the frontend UI.
+type AgentInfo struct {
+	ID             string             `json:"id"`
+	Name           string             `json:"name"`
+	Description    string             `json:"description,omitempty"`
+	Command        string             `json:"command"`
+	Args           []string           `json:"args"`
+	Available      bool               `json:"available"`
+	ResolvedPath   string             `json:"resolvedPath,omitempty"`
+	SupportsEffort bool               `json:"supportsEffort"`
+	Presets        []store.AgentModel `json:"presets,omitempty"`
 }
 
 // AskRequest is sent from the frontend when the user submits a message.
@@ -92,6 +114,10 @@ func NewApp() (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prof store: %w", err)
 	}
+	agents, err := store.NewAgentStore(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("agent store: %w", err)
+	}
 	sessions, err := store.NewSessionStore(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("session store: %w", err)
@@ -101,7 +127,10 @@ func NewApp() (*App, error) {
 		return nil, fmt.Errorf("lesson store: %w", err)
 	}
 
-	acpEngine := ai.NewACP(cwd, logger)
+	activeAgent, ok := agents.Get(cur.Agent)
+	if !ok {
+		activeAgent = agents.First()
+	}
 	fallback := ai.NewAgyOneShot(cwd, logger)
 
 	app := &App{
@@ -109,16 +138,16 @@ func NewApp() (*App, error) {
 		cwd:           cwd,
 		logger:        logger,
 		profs:         profs,
+		agents:        agents,
 		sessions:      sessions,
 		lessons:       lessons,
 		settings:      settings,
-		engine:        acpEngine,
 		fallback:      fallback,
 		runners:       make(map[string]*sessionRunner),
 		threadSession: make(map[string]string),
 	}
 
-	acpEngine.OnEvent(app.onEngineEvent)
+	app.swapEngine(activeAgent)
 	fallback.OnEvent(app.onEngineEvent)
 	return app, nil
 }
@@ -144,8 +173,10 @@ func (a *App) startup(ctx context.Context) {
 	go func() {
 		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		if err := a.currentEngine().Start(sctx); err != nil {
-			a.logger.Logf("acp startup deferred/failed (fallback ready): %v", err)
+		if eng := a.currentEngine(); eng != nil {
+			if err := eng.Start(sctx); err != nil {
+				a.logger.Logf("acp startup deferred/failed (agent=%s): %v", a.currentAgentID(), err)
+			}
 		}
 	}()
 }
@@ -158,8 +189,16 @@ func (a *App) shutdown(ctx context.Context) {
 	}
 	a.runnersMu.Unlock()
 
-	if eng := a.currentEngine(); eng != nil {
-		_ = eng.Close()
+	a.engineMu.Lock()
+	var activeToClose ai.Engine
+	if a.activeEngine != nil {
+		a.activeEngine.retired = true
+		activeToClose = a.activeEngine.engine
+		a.activeEngine.engine = nil
+	}
+	a.engineMu.Unlock()
+	if activeToClose != nil {
+		_ = activeToClose.Close()
 	}
 	if a.fallback != nil {
 		_ = a.fallback.Close()
@@ -175,10 +214,98 @@ func (a *App) ShowAndFocus() {
 	window.FocusWindow(a.resolveHWND())
 }
 
+func buildACPConfig(ag store.Agent) ai.ACPConfig {
+	presets := make([]ai.ModelInfo, 0, len(ag.Presets))
+	for _, p := range ag.Presets {
+		presets = append(presets, ai.ModelInfo{ID: p.ID, Name: p.Name})
+	}
+	return ai.ACPConfig{
+		AgentID:        ag.ID,
+		AgentName:      ag.Name,
+		Command:        ag.Command,
+		Args:           ag.Args,
+		Env:            ag.Env,
+		ModelsCommand:  ag.ModelsCommand,
+		ModelsArgs:     ag.ModelsArgs,
+		EffortConfigID: ag.EffortConfigID,
+		Presets:        presets,
+	}
+}
+
+func (a *App) swapEngine(ag store.Agent) ai.Engine {
+	nextEng := ai.NewACPWithConfig(a.cwd, buildACPConfig(ag), a.logger)
+	nextEng.OnEvent(a.onEngineEvent)
+	nextManaged := &managedEngine{
+		agentID:   ag.ID,
+		agentName: ag.Name,
+		engine:    nextEng,
+	}
+
+	var oldToClose ai.Engine
+	a.engineMu.Lock()
+	old := a.activeEngine
+	a.activeEngine = nextManaged
+	if old != nil {
+		old.retired = true
+		if old.inFlight <= 0 && old.engine != nil {
+			oldToClose = old.engine
+			old.engine = nil
+		}
+	}
+	a.engineMu.Unlock()
+
+	if oldToClose != nil {
+		_ = oldToClose.Close()
+	}
+	if a.logger != nil {
+		a.logger.Logf("engine active agent=%s (%s)", ag.ID, ag.Command)
+	}
+	return nextEng
+}
+
 func (a *App) currentEngine() ai.Engine {
 	a.engineMu.Lock()
 	defer a.engineMu.Unlock()
-	return a.engine
+	if a.activeEngine == nil {
+		return nil
+	}
+	return a.activeEngine.engine
+}
+
+func (a *App) currentAgentID() string {
+	a.engineMu.Lock()
+	defer a.engineMu.Unlock()
+	if a.activeEngine == nil {
+		return ""
+	}
+	return a.activeEngine.agentID
+}
+
+func (a *App) acquireEngine() *managedEngine {
+	a.engineMu.Lock()
+	defer a.engineMu.Unlock()
+	if a.activeEngine == nil {
+		return nil
+	}
+	a.activeEngine.inFlight++
+	return a.activeEngine
+}
+
+func (a *App) releaseEngine(me *managedEngine) {
+	if me == nil {
+		return
+	}
+	var toClose ai.Engine
+	a.engineMu.Lock()
+	me.inFlight--
+	if me.retired && me.inFlight <= 0 && me.engine != nil {
+		toClose = me.engine
+		me.engine = nil
+	}
+	a.engineMu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
 }
 
 func (a *App) runnerFor(sessionID string) *sessionRunner {
@@ -303,6 +430,15 @@ func (a *App) SaveSettings(s store.Settings) error {
 	prev := a.settings.Get()
 	// Defense in depth: only PickLessonsDir (native OS dialog) may change LessonsDir.
 	s.LessonsDir = prev.LessonsDir
+	if a.agents != nil {
+		_ = a.agents.Reload()
+		if s.Agent == "" {
+			s.Agent = prev.Agent
+		}
+		if _, ok := a.agents.Get(s.Agent); !ok {
+			s.Agent = a.agents.First().ID
+		}
+	}
 	if err := a.settings.Save(s); err != nil {
 		return err
 	}
@@ -312,6 +448,18 @@ func (a *App) SaveSettings(s store.Settings) error {
 	}
 	if !s.GhostMode {
 		a.SetWindowOpacity(s.ActiveOpacity)
+	}
+	if a.agents != nil && !strings.EqualFold(prev.Agent, s.Agent) {
+		if ag, ok := a.agents.Get(s.Agent); ok {
+			nextEng := a.swapEngine(ag)
+			go func() {
+				sctx, cancel := context.WithTimeout(a.rootCtx(), 15*time.Second)
+				defer cancel()
+				if err := nextEng.Start(sctx); err != nil {
+					a.logger.Logf("hot-swap agent=%s startup deferred/failed: %v", ag.ID, err)
+				}
+			}()
+		}
 	}
 	return nil
 }
@@ -337,9 +485,23 @@ func (a *App) PickLessonsDir() (string, error) {
 	return chosen, nil
 }
 
-// RestartBackend restarts the long-lived AI backend; Engine.IsLive resets automatically per process.
+// RestartBackend reloads agents.json and restarts the active AI backend.
 func (a *App) RestartBackend() error {
 	a.logger.Logf("RestartBackend requested")
+	if a.agents != nil {
+		if err := a.agents.Reload(); err != nil {
+			return err
+		}
+		cur := a.settings.Get()
+		ag, ok := a.agents.Get(cur.Agent)
+		if !ok {
+			ag = a.agents.First()
+		}
+		nextEng := a.swapEngine(ag)
+		ctx, cancel := context.WithTimeout(a.rootCtx(), 15*time.Second)
+		defer cancel()
+		return nextEng.Start(ctx)
+	}
 	eng := a.currentEngine()
 	if eng != nil {
 		_ = eng.Close()
@@ -350,11 +512,98 @@ func (a *App) RestartBackend() error {
 	return nil
 }
 
-// ListModels returns available AI models from `agy models`.
+// ListAgents reloads ~/.prof-app/agents.json and returns all configured ACP agents with PATH status.
+func (a *App) ListAgents() ([]AgentInfo, error) {
+	if a.agents == nil {
+		return nil, nil
+	}
+	if err := a.agents.Reload(); err != nil {
+		return nil, err
+	}
+	list := a.agents.List()
+	out := make([]AgentInfo, 0, len(list))
+	for _, ag := range list {
+		resolved := ai.ResolveAgentCommand(ag.ID, ag.Command)
+		out = append(out, AgentInfo{
+			ID:             ag.ID,
+			Name:           ag.Name,
+			Description:    ag.Description,
+			Command:        ag.Command,
+			Args:           ag.Args,
+			Available:      resolved != "",
+			ResolvedPath:   resolved,
+			SupportsEffort: ag.EffortConfigID != "",
+			Presets:        ag.Presets,
+		})
+	}
+	return out, nil
+}
+
+// OpenAgentsFile opens ~/.prof-app/agents.json so the user can configure or add custom ACP CLIs.
+func (a *App) OpenAgentsFile() error {
+	if a.agents == nil {
+		return fmt.Errorf("agent store not initialized")
+	}
+	cmd := exec.Command("cmd", "/c", "start", "", a.agents.Path())
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Start()
+}
+
+// ListModels returns available AI models for the currently selected agent.
 func (a *App) ListModels() []ai.ModelInfo {
+	if a.settings == nil {
+		ctx, cancel := context.WithTimeout(a.rootCtx(), 12*time.Second)
+		defer cancel()
+		return ai.ListModels(ctx)
+	}
+	return a.ListModelsForAgent(a.settings.Get().Agent)
+}
+
+// ListModelsForAgent returns available AI models for the specified agent ID.
+func (a *App) ListModelsForAgent(agentID string) []ai.ModelInfo {
 	ctx, cancel := context.WithTimeout(a.rootCtx(), 12*time.Second)
 	defer cancel()
-	return ai.ListModels(ctx)
+
+	if a.agents == nil {
+		return ai.ListModels(ctx)
+	}
+	_ = a.agents.Reload()
+	ag, ok := a.agents.Get(agentID)
+	if !ok {
+		ag = a.agents.First()
+	}
+
+	if me := a.acquireEngine(); me != nil {
+		matches := strings.EqualFold(me.agentID, ag.ID)
+		eng := me.engine
+		if matches {
+			if ml, ok := eng.(ai.ModelLister); ok {
+				models := ml.ListModels(ctx)
+				a.releaseEngine(me)
+				if len(models) > 0 {
+					return models
+				}
+			} else {
+				a.releaseEngine(me)
+			}
+		} else {
+			a.releaseEngine(me)
+		}
+	}
+
+	if ag.ModelsCommand != "" {
+		if models := ai.ListModelsFromCommand(ctx, ag.ModelsCommand, ag.ModelsArgs); len(models) > 0 {
+			return models
+		}
+	}
+	if len(ag.Presets) > 0 {
+		out := make([]ai.ModelInfo, 0, len(ag.Presets))
+		for _, p := range ag.Presets {
+			out = append(out, ai.ModelInfo{ID: p.ID, Name: p.Name})
+		}
+		return out
+	}
+	return nil
 }
 
 // ListProfs returns all configured prof personas.
@@ -671,34 +920,76 @@ func (a *App) UndoFork(forkID string) (UndoForkResult, error) {
 // ensureThread prepares a live backend thread for sess, loading existing history or
 // degrading to a new thread with a digest seed if the backend cannot resume it.
 func (a *App) ensureThread(ctx context.Context, sess *store.Session, primary ai.Engine) (eng ai.Engine, threadID string, useOneShot bool) {
+	eng, threadID, useOneShot, _ = a.ensureThreadForAgent(ctx, sess, primary, a.currentAgentID())
+	return eng, threadID, useOneShot
+}
+
+func (a *App) ensureThreadForAgent(ctx context.Context, sess *store.Session, primary ai.Engine, activeAgentID string) (eng ai.Engine, threadID string, useOneShot bool, err error) {
+	// If this session belonged to a different agent, start fresh on the active agent with carried digest context.
+	if sess.ConversationID != "" && activeAgentID != "" {
+		sessAgent := sess.AgentID
+		if sessAgent == "" {
+			sessAgent = "agy"
+		}
+		if !strings.EqualFold(sessAgent, activeAgentID) {
+			a.logger.Logf("session %s switching agent %s -> %s, seeding fresh thread", sess.ID, sessAgent, activeAgentID)
+			if sess.Seed == "" && len(sess.Messages) > 0 {
+				sess.Seed = buildDigestSeed(*sess, "agent-switched")
+			}
+			sess.ConversationID = ""
+			sess.Primed = false
+		}
+	}
+
 	threadID = sess.ConversationID
 	eng = primary
+	canFallbackOneShot := (activeAgentID == "" || strings.EqualFold(activeAgentID, "agy")) && a.fallback != nil
 
+	var primaryErr error
 	if eng == nil {
-		useOneShot = true
-	} else if err := eng.Start(ctx); err != nil {
-		a.logger.Logf("acp unavailable, falling back to AgyOneShot: %v", err)
-		useOneShot = true
+		if canFallbackOneShot {
+			useOneShot = true
+		} else {
+			return nil, "", false, fmt.Errorf("agent %q engine unavailable", activeAgentID)
+		}
+	} else if serr := eng.Start(ctx); serr != nil {
+		primaryErr = serr
+		if canFallbackOneShot {
+			a.logger.Logf("acp unavailable, falling back to AgyOneShot: %v", serr)
+			useOneShot = true
+		} else {
+			return nil, "", false, serr
+		}
 	}
 
 	if !useOneShot {
 		if threadID == "" {
-			tid, _, err := eng.NewThread(ctx, a.cwd)
-			if err != nil {
-				a.logger.Logf("acp NewThread failed, falling back to AgyOneShot: %v", err)
-				useOneShot = true
+			tid, _, nerr := eng.NewThread(ctx, a.cwd)
+			if nerr != nil {
+				primaryErr = nerr
+				if canFallbackOneShot {
+					a.logger.Logf("acp NewThread failed, falling back to AgyOneShot: %v", nerr)
+					useOneShot = true
+				} else {
+					return nil, "", false, nerr
+				}
 			} else {
 				threadID = tid
 				sess.ConversationID = tid
 				sess.Primed = false
 			}
 		} else if !eng.IsLive(threadID) {
-			if err := eng.LoadThread(ctx, threadID, a.cwd); err != nil {
-				a.logger.Logf("acp LoadThread(%s) failed (%v), creating new thread with digest seed", threadID, err)
+			if lerr := eng.LoadThread(ctx, threadID, a.cwd); lerr != nil {
+				a.logger.Logf("acp LoadThread(%s) failed (%v), creating new thread with digest seed", threadID, lerr)
 				tid, _, nerr := eng.NewThread(ctx, a.cwd)
 				if nerr != nil {
-					a.logger.Logf("acp NewThread fallback failed, using AgyOneShot: %v", nerr)
-					useOneShot = true
+					primaryErr = nerr
+					if canFallbackOneShot {
+						a.logger.Logf("acp NewThread fallback failed, using AgyOneShot: %v", nerr)
+						useOneShot = true
+					} else {
+						return nil, "", false, nerr
+					}
 				} else {
 					threadID = tid
 					sess.ConversationID = tid
@@ -712,13 +1003,19 @@ func (a *App) ensureThread(ctx context.Context, sess *store.Session, primary ai.
 	}
 
 	if useOneShot {
+		if a.fallback == nil {
+			if primaryErr != nil {
+				return nil, "", false, primaryErr
+			}
+			return nil, "", false, fmt.Errorf("no engine available")
+		}
 		eng = a.fallback
 		if threadID == "" {
 			tid, _, _ := a.fallback.NewThread(ctx, a.cwd)
 			threadID = tid
 		}
 	}
-	return eng, threadID, useOneShot
+	return eng, threadID, useOneShot, nil
 }
 
 func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q *eventQueue) {
@@ -741,10 +1038,42 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 		replyLen = 3
 	}
 
-	eng, threadID, useOneShot := a.ensureThread(ctx, &sess, a.currentEngine())
+	me := a.acquireEngine()
+	defer a.releaseEngine(me)
+	var primary ai.Engine
+	var agentID, agentName string
+	if me != nil {
+		primary = me.engine
+		agentID = me.agentID
+		agentName = me.agentName
+	}
+
+	eng, threadID, useOneShot, ensureErr := a.ensureThreadForAgent(ctx, &sess, primary, agentID)
 	engineMode := "acp"
 	if useOneShot {
 		engineMode = "one-shot"
+	}
+	if ensureErr != nil {
+		errText := ensureErr.Error()
+		updated, _ := a.sessions.Mutate(sess.ID, func(s *store.Session) error {
+			for i := range s.Messages {
+				if s.Messages[i].ID == t.asstID {
+					s.Messages[i].Error = errText
+					break
+				}
+			}
+			return nil
+		})
+		a.emitDone(TurnDonePayload{
+			SessionID:   sess.ID,
+			Session:     updated,
+			DurationSec: time.Since(start).Seconds(),
+			EngineMode:  engineMode,
+			AgentID:     agentID,
+			AgentName:   agentName,
+			Error:       errText,
+		})
+		return
 	}
 
 	var configWarning string
@@ -817,6 +1146,8 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 			TokensUsed:  tokensUsed,
 			DurationSec: elapsed,
 			EngineMode:  engineMode,
+			AgentID:     agentID,
+			AgentName:   agentName,
 			Warning:     configWarning,
 			Error:       errText,
 			Stopped:     stopped,
@@ -824,10 +1155,10 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 		return
 	}
 
-	// Resolve real conversation ID when running via AgyOneShot.
+	// Resolve external conversation ID when running via a one-shot CLI.
 	finalConvID := threadID
-	if useOneShot {
-		if convID := a.fallback.LastConversationID(threadID); convID != "" {
+	if resolver, ok := eng.(ai.ThreadIDResolver); ok {
+		if convID := resolver.LastConversationID(threadID); convID != "" {
 			finalConvID = convID
 		}
 	}
@@ -947,6 +1278,7 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 					ForkID:    forkedSess.ID,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 				})
+				p.AgentID = agentID
 				p.ConversationID = finalConvID
 				p.Primed = !useOneShot
 				p.Messages = kept
@@ -962,6 +1294,8 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 				TokensUsed:    tokensUsed,
 				DurationSec:   elapsed,
 				EngineMode:    engineMode,
+				AgentID:       agentID,
+				AgentName:     agentName,
 				Warning:       configWarning,
 			})
 			return
@@ -970,6 +1304,7 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 
 	// Normal same-session update.
 	updated, _ := a.sessions.Mutate(sess.ID, func(s *store.Session) error {
+		s.AgentID = agentID
 		s.ConversationID = finalConvID
 		s.Primed = !useOneShot
 		s.Seed = "" // consumed on this turn
@@ -1008,6 +1343,8 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 		TokensUsed:  tokensUsed,
 		DurationSec: elapsed,
 		EngineMode:  engineMode,
+		AgentID:     agentID,
+		AgentName:   agentName,
 		Warning:     configWarning,
 	})
 }

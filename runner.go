@@ -40,6 +40,8 @@ type TurnDonePayload struct {
 	TokensUsed    int            `json:"tokensUsed"`
 	DurationSec   float64        `json:"durationSec"`
 	EngineMode    string         `json:"engineMode,omitempty"` // "acp" | "one-shot"
+	AgentID       string         `json:"agentId,omitempty"`
+	AgentName     string         `json:"agentName,omitempty"`
 	Warning       string         `json:"warning,omitempty"`
 	Error         string         `json:"error,omitempty"`
 	Stopped       bool           `json:"stopped,omitempty"`

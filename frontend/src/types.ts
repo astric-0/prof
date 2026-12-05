@@ -41,6 +41,7 @@ export interface Session {
   id: string;
   title: string;
   profId: string;
+  agentId?: string;
   conversationId?: string;
   seed?: string;
   primed?: boolean;
@@ -78,7 +79,9 @@ export interface Settings {
   fadeDelayMs: number;
   showVisibilityBar: boolean;
   alwaysOnTop: boolean;
+  agent: string;
   model: string;
+  agentModels?: Record<string, string>;
   effort: string;
   autoFork: boolean;
   defaultProfId: string;
@@ -91,6 +94,18 @@ export interface Settings {
 export interface ModelInfo {
   id: string;
   name: string;
+}
+
+export interface AgentInfo {
+  id: string;
+  name: string;
+  description?: string;
+  command: string;
+  args: string[];
+  available: boolean;
+  resolvedPath?: string;
+  supportsEffort: boolean;
+  presets?: ModelInfo[];
 }
 
 export interface AskRequest {
@@ -133,6 +148,8 @@ export interface TurnDonePayload {
   tokensUsed: number;
   durationSec: number;
   engineMode?: 'acp' | 'one-shot' | string;
+  agentId?: string;
+  agentName?: string;
   warning?: string;
   error?: string;
   stopped?: boolean;

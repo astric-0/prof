@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { sanitizeStreamingDisplay } from './streaming';
 import type {
+  AgentInfo,
   Lesson,
   ModelInfo,
   Prof,
@@ -50,7 +51,9 @@ const DEFAULT_SETTINGS: Settings = {
   fadeDelayMs: 500,
   showVisibilityBar: true,
   alwaysOnTop: true,
+  agent: 'agy',
   model: '',
+  agentModels: {},
   effort: '',
   autoFork: true,
   defaultProfId: 'auto',
@@ -74,6 +77,7 @@ export function App() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
 
@@ -101,6 +105,7 @@ export function App() {
   const [errorBySession, setErrorBySession] = useState<Record<string, string>>({});
   const [statsBySession, setStatsBySession] = useState<Record<string, string>>({});
   const [engineMode, setEngineMode] = useState<string>('acp');
+  const [activeAgentName, setActiveAgentName] = useState<string>('');
   const [isGhosted, setIsGhosted] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -251,10 +256,19 @@ export function App() {
     };
   }, [menuOpen]);
 
-  const loadModels = useCallback(async () => {
+  const loadAgents = useCallback(async () => {
+    try {
+      const ags = await api.listAgents();
+      setAgents(ags || []);
+    } catch (e) {
+      setErrorBySession((prev) => ({ ...prev, [activeIdRef.current || 'global']: String(e) }));
+    }
+  }, []);
+
+  const loadModels = useCallback(async (agentId?: string) => {
     setLoadingModels(true);
     try {
-      const m = await api.listModels();
+      const m = agentId ? await api.listModelsForAgent(agentId) : await api.listModels();
       setModels(m || []);
     } catch {
       // fallback handled by backend
@@ -267,18 +281,22 @@ export function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [p, s, l, cfg] = await Promise.all([
+        const [p, ags, s, l, cfg] = await Promise.all([
           api.listProfs(),
+          api.listAgents(),
           api.listSessions(),
           api.listLessons(),
           api.getSettings(),
         ]);
         setProfs(p || []);
+        setAgents(ags || []);
         setLessons(l || []);
         if (cfg) {
           setSettings(cfg);
           setSelectedProfId(cfg.defaultProfId || 'auto');
           currentAlphaRef.current = cfg.activeOpacity || 1.0;
+          const ag = (ags || []).find((a) => a.id === cfg.agent);
+          if (ag) setActiveAgentName(ag.name);
         }
         setSettingsLoaded(true);
 
@@ -292,7 +310,7 @@ export function App() {
           setActiveId(created.id);
         }
 
-        loadModels();
+        loadModels(cfg?.agent);
       } catch (e) {
         setErrorBySession((prev) => ({ ...prev, global: String(e) }));
         setSettingsLoaded(true);
@@ -375,6 +393,9 @@ export function App() {
       if (done.engineMode) {
         setEngineMode(done.engineMode);
       }
+      if (done.agentName) {
+        setActiveAgentName(done.agentName);
+      }
 
       if (done.stopped) {
         setStatsBySession((prev) => ({ ...prev, [done.session.id]: 'Stopped' }));
@@ -426,21 +447,30 @@ export function App() {
   };
 
   const updateSettings = useCallback((next: Settings, immediate = false) => {
+    const agentChanged = next.agent !== settingsRef.current.agent;
     setSettings(next);
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
-    const persist = () => {
-      api.saveSettings(next).catch((e) =>
-        setErrorBySession((prev) => ({ ...prev, [activeIdRef.current || 'global']: String(e) })),
-      );
+    const persist = async () => {
+      try {
+        await api.saveSettings(next);
+        if (agentChanged) {
+          setEngineMode('acp');
+          const ag = agents.find((a) => a.id === next.agent);
+          setActiveAgentName(ag?.name || next.agent);
+          loadModels(next.agent);
+        }
+      } catch (e) {
+        setErrorBySession((prev) => ({ ...prev, [activeIdRef.current || 'global']: String(e) }));
+      }
     };
     if (immediate) {
-      persist();
+      void persist();
     } else {
-      saveTimerRef.current = window.setTimeout(persist, 160);
+      saveTimerRef.current = window.setTimeout(() => { void persist(); }, 160);
     }
-  }, []);
+  }, [agents, loadModels]);
 
   const activeBusy = !!busyBySession[activeId];
   const activeStream = streamBySession[activeId];
@@ -627,6 +657,9 @@ export function App() {
   const handleRestartBackend = async () => {
     try {
       await api.restartBackend();
+      await loadAgents();
+      await loadModels(settingsRef.current.agent);
+      setEngineMode('acp');
       setStatsBySession((prev) => ({ ...prev, [activeId]: 'Backend restarted' }));
     } catch (e) {
       setErrorBySession((prev) => ({ ...prev, [activeId || 'global']: String(e) }));
@@ -646,8 +679,11 @@ export function App() {
   };
 
   const openTabs = sessions.filter((s) => !s.archived).slice(0, 14);
+  const currentAgentInfo = agents.find((a) => a.id === settings.agent);
   const activeModelLabel =
-    models.find((m) => m.id === settings.model)?.name || settings.model || 'Default model';
+    models.find((m) => m.id === settings.model)?.name ||
+    settings.model ||
+    (currentAgentInfo ? `${currentAgentInfo.name} Default` : 'Default model');
   const canQuizOrSave = !activeBusy && !!activeSession && activeSession.messages.length > 0;
 
   return (
@@ -736,7 +772,10 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => {
+                  loadAgents();
+                  setSettingsOpen(true);
+                }}
                 className="p-1.5 rounded hover:opacity-75"
                 title="Open Settings"
               >
@@ -840,6 +879,7 @@ export function App() {
                     type="button"
                     onClick={() => {
                       setMenuOpen(false);
+                      loadAgents();
                       setSettingsOpen(true);
                     }}
                     className="w-full flex items-center gap-2 px-3 py-1.5 hover:opacity-80 text-left font-medium"
@@ -997,7 +1037,10 @@ export function App() {
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                loadAgents();
+                setSettingsOpen(true);
+              }}
               className="flex items-center gap-1 px-1.5 py-0.5 rounded border truncate max-w-[130px] hover:opacity-85"
               style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)', color: 'var(--text-main)' }}
               title={`Active model: ${activeModelLabel} (click to change)`}
@@ -1330,6 +1373,7 @@ export function App() {
             onStop={() => handleStop(activeId)}
             busy={activeBusy}
             engineMode={engineMode}
+            agentName={activeAgentName || currentAgentInfo?.name}
             lastStats={
               activeStream?.tokensUsed && activeStream?.contextSize
                 ? `${activeStream.tokensUsed}/${activeStream.contextSize} ctx`
@@ -1342,13 +1386,15 @@ export function App() {
       {settingsOpen && (
         <SettingsModal
           settings={settings}
+          agents={agents}
           models={models}
           profs={profs}
           loadingModels={loadingModels}
-          onRefreshModels={loadModels}
+          onRefreshModels={() => loadModels(settings.agent)}
           onChange={(next) => updateSettings(next, true)}
           onDockNow={(side) => api.dockWindow(side)}
           onOpenProfsFile={() => api.openProfsFile()}
+          onOpenAgentsFile={() => api.openAgentsFile()}
           onOpenLessonsFolder={() => api.openLessonsFolder()}
           onPickLessonsDir={handlePickLessonsDir}
           onRestartBackend={handleRestartBackend}

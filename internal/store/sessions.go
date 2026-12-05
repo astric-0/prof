@@ -45,6 +45,7 @@ type Session struct {
 	ID             string    `json:"id"`
 	Title          string    `json:"title"`
 	ProfID         string    `json:"profId"`
+	AgentID        string    `json:"agentId,omitempty"`
 	ConversationID string    `json:"conversationId,omitempty"`
 	Seed           string    `json:"seed,omitempty"`       // carried context for the first turn of a new thread
 	Primed         bool      `json:"primed"`               // persona+protocol already sent on this thread
@@ -62,6 +63,7 @@ type SessionMeta struct {
 	ID             string   `json:"id"`
 	Title          string   `json:"title"`
 	ProfID         string   `json:"profId"`
+	AgentID        string   `json:"agentId,omitempty"`
 	ConversationID string   `json:"conversationId,omitempty"`
 	Primed         bool     `json:"primed"`
 	RouteFrom      string   `json:"routeFrom,omitempty"`
@@ -177,6 +179,7 @@ func (s *SessionStore) readSessionFile(meta SessionMeta) (Session, error) {
 				ID:             meta.ID,
 				Title:          meta.Title,
 				ProfID:         meta.ProfID,
+				AgentID:        meta.AgentID,
 				ConversationID: meta.ConversationID,
 				Primed:         meta.Primed,
 				RouteFrom:      meta.RouteFrom,
@@ -223,6 +226,7 @@ func (s *SessionStore) writeIndexLocked() error {
 			ID:             sess.ID,
 			Title:          sess.Title,
 			ProfID:         sess.ProfID,
+			AgentID:        sess.AgentID,
 			ConversationID: sess.ConversationID,
 			Primed:         sess.Primed,
 			RouteFrom:      sess.RouteFrom,

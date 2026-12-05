@@ -30,12 +30,20 @@ export function GradeLesson(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['GradeLesson'](arg1, arg2, arg3, arg4, arg5);
 }
 
+export function ListAgents() {
+  return window['go']['main']['App']['ListAgents']();
+}
+
 export function ListLessons() {
   return window['go']['main']['App']['ListLessons']();
 }
 
 export function ListModels() {
   return window['go']['main']['App']['ListModels']();
+}
+
+export function ListModelsForAgent(arg1) {
+  return window['go']['main']['App']['ListModelsForAgent'](arg1);
 }
 
 export function ListProfs() {
@@ -48,6 +56,10 @@ export function ListSessions() {
 
 export function MinimizeWindow() {
   return window['go']['main']['App']['MinimizeWindow']();
+}
+
+export function OpenAgentsFile() {
+  return window['go']['main']['App']['OpenAgentsFile']();
 }
 
 export function OpenIndexFile() {
