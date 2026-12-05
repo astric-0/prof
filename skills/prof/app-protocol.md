@@ -15,7 +15,7 @@ Applies when a message starts with `[prof-app]`. The companion app renders Markd
 | | `side` | A tangent the student will likely return from ("wait, what is git diff?" in a rebase lesson) |
 | | `new` | A clearly unrelated new subject |
 | `tags` | 1–3 lowercase words | For the lesson index |
-| `prof` | persona id (e.g. `dev`, `phil`) | Optional on turn 1 or `relation: "new"` to pick the best teaching persona |
+| `prof` | persona id (e.g. `dev`, `phil`, `ric`) | Optional on turn 1 or `relation: "new"` to pick the best teaching persona |
 
 The header gives you `topic: "<x>" | prof: <id> | len: <1..5>/5 (...) | today: <yyyy-MM-dd>`. Judge `relation` against `topic`. When in doubt, choose `same` — a wrong fork is more annoying than a long thread. The app moves a `side`/`new` exchange onto a fresh backend thread in its own tab and carries the context there, so answer it fully anyway.
 
@@ -57,6 +57,7 @@ Cover the **whole session** (every question asked, every correction made), not o
 
 - A `[prof-app] review` turn includes `<carried_context>` with the saved lesson note. Quiz the student on it (`SKILL.md` Step 6).
 - `Mode: Quiz` runs a 3-question interactive quiz on the current session, **one question at a time**, keeping `relation: "same"`.
+- `Mode: Reflect` (or personal lyric reflection with `ric`) explores how the song connects to the listener: keep `relation: "same"` so `AutoFork` does not split an intimate thread, ask 1–2 gentle lyric-anchored questions per turn, and never armchair-diagnose.
 - After the final grade, add a line `<!--prof-review {"score":2,"of":3}-->`.
 
 ## 6. Reply length control

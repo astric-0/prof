@@ -45,6 +45,7 @@ const MermaidBlock: React.FC<{ code: string; dark: boolean }> = ({ code, dark })
       startOnLoad: false,
       theme: dark ? 'dark' : 'neutral',
       securityLevel: 'strict',
+      htmlLabels: false,
     });
     const id = 'mmd-' + Math.random().toString(36).slice(2, 10);
     mermaid

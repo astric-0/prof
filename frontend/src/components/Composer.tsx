@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { Prof } from '../types';
 import { Clipboard, GitBranch, Send, Square } from 'lucide-react';
 
@@ -16,7 +16,11 @@ interface ComposerProps {
   lastStats?: string;
 }
 
-const MODES = ['ELI5', 'Deeper', 'Diagram it', 'Example', 'Cheat sheet', 'Lab', 'Quiz'];
+function modesForProf(profId: string): string[] {
+  const practiceMode =
+    profId === 'phil' ? 'Thought Exp.' : profId === 'ric' ? 'Reflect' : 'Lab';
+  return ['ELI5', 'Deeper', 'Diagram it', 'Example', 'Cheat sheet', practiceMode, 'Quiz'];
+}
 
 export const Composer: React.FC<ComposerProps> = ({
   profs,
@@ -34,6 +38,16 @@ export const Composer: React.FC<ComposerProps> = ({
   const [text, setText] = useState('');
   const [activeMode, setActiveMode] = useState('');
   const [asideMode, setAsideMode] = useState(false);
+
+  const modes = modesForProf(selectedProfId);
+  const selectedProf = profs.find((p) => p.id === selectedProfId);
+  const accentColor = selectedProf?.accent || '#d97706';
+
+  useEffect(() => {
+    if (activeMode && !modes.includes(activeMode)) {
+      setActiveMode('');
+    }
+  }, [activeMode, modes]);
 
   const handleSubmit = () => {
     const trimmed = text.trim();
@@ -65,7 +79,7 @@ export const Composer: React.FC<ComposerProps> = ({
           onChange={(e) => onChangeProf(e.target.value)}
           className="text-[11px] font-medium px-2 py-0.5 rounded-full border outline-none shrink-0"
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border-main)' }}
-          title="Select Prof persona (Auto picks Dev vs Phil by subject)"
+          title="Select Prof persona (Auto picks Dev, Phil, or Ric by subject)"
         >
           <option value="auto">Auto Prof</option>
           {profs.map((p) => (
@@ -105,7 +119,7 @@ export const Composer: React.FC<ComposerProps> = ({
           <Clipboard size={10} /> Clip
         </button>
 
-        {MODES.map((m) => {
+        {modes.map((m) => {
           const isOn = activeMode === m;
           return (
             <button
@@ -117,9 +131,9 @@ export const Composer: React.FC<ComposerProps> = ({
               }}
               className="text-[11px] px-2 py-0.5 rounded-full border shrink-0 transition"
               style={{
-                background: isOn ? '#d97706' : 'var(--bg-card)',
+                background: isOn ? accentColor : 'var(--bg-card)',
                 color: isOn ? '#ffffff' : 'var(--text-main)',
-                borderColor: isOn ? '#d97706' : 'var(--border-main)',
+                borderColor: isOn ? accentColor : 'var(--border-main)',
               }}
             >
               {m}
@@ -147,7 +161,11 @@ export const Composer: React.FC<ComposerProps> = ({
               ? 'Ask an aside in a new forked tab...'
               : activeMode === 'Quiz'
                 ? 'Press Enter to start 3-question session quiz, or specify a topic...'
-                : 'Ask Prof anything... (Enter to send)'
+                : activeMode === 'Reflect'
+                  ? 'Paste lyrics or share why this song resonates with you...'
+                  : selectedProfId === 'ric'
+                    ? 'Ask Ric about lyrics, metaphors, or meaning... (Enter to send)'
+                    : 'Ask Prof anything... (Enter to send)'
           }
           className="flex-1 bg-transparent outline-none resize-none text-sm max-h-28"
           disabled={busy}
@@ -169,7 +187,7 @@ export const Composer: React.FC<ComposerProps> = ({
             onClick={handleSubmit}
             disabled={!text.trim() && !activeMode}
             className="p-2 rounded-lg text-white disabled:opacity-40 transition shrink-0"
-            style={{ background: asideMode ? '#7c3aed' : '#d97706' }}
+            style={{ background: asideMode ? '#7c3aed' : accentColor }}
             aria-label="Send"
           >
             <Send size={14} />

@@ -118,3 +118,24 @@ func TestTruncateTextPreservesValidUTF8(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPromptAutoSelectIncludesAllPersonasAndReflectMode(t *testing.T) {
+	dataDir := t.TempDir()
+	profs, err := store.NewProfStore(dataDir)
+	if err != nil {
+		t.Fatalf("NewProfStore failed: %v", err)
+	}
+	app := &App{profs: profs, cwd: t.TempDir()}
+	sess := store.Session{ID: "s1", Title: "New Session"}
+
+	autoPrompt := app.buildPrompt(sess, store.Prof{}, "Why did I replay this verse?", "Reflect", 3, true, "")
+	if !strings.Contains(autoPrompt, "prof: auto") {
+		t.Fatalf("expected prof: auto in header, got:\n%s", autoPrompt)
+	}
+	if !strings.Contains(autoPrompt, "Persona: Ric") || !strings.Contains(autoPrompt, "Persona: Phil") || !strings.Contains(autoPrompt, "Persona: Dev") {
+		t.Fatalf("expected all persona system hints in auto-select priming prompt, got:\n%s", autoPrompt)
+	}
+	if !strings.Contains(autoPrompt, "Mode: Reflect") {
+		t.Fatalf("expected Reflect mode directive, got:\n%s", autoPrompt)
+	}
+}

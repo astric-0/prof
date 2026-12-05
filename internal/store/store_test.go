@@ -21,9 +21,44 @@ func TestDetectWordBoundaries(t *testing.T) {
 	if p := st.Detect("Let's learn Go interfaces and goroutines"); p.ID != "dev" {
 		t.Fatalf("expected dev for Go question, got %q", p.ID)
 	}
+	if p := st.Detect("Break down these song lyrics line by line and explain the metaphor"); p.ID != "ric" {
+		t.Fatalf("expected ric for lyrics question, got %q", p.ID)
+	}
+	if _, score := st.DetectWithScore("Hello there, just thinking out loud"); score != 0 {
+		t.Fatalf("expected score 0 for unmatched prompt, got %d", score)
+	}
 	// Purely non-matching phrase containing "ago" / "Google" / "category" should match 0 for Dev (default fallback is first prof).
 	if p := st.Detect("Long ago, Google had a moral dilemma about virtue"); p.ID != "phil" {
 		t.Fatalf("expected phil (dilemma/moral/virtue), got %q", p.ID)
+	}
+}
+
+func TestProfStoreMergesMissingDefaultsWithoutOverwritingCustom(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `[
+  {
+    "id": "dev",
+    "name": "Dev",
+    "title": "Custom Dev Title",
+    "accent": "#111111",
+    "description": "Custom desc",
+    "keywords": ["git"],
+    "systemHint": "Custom hint"
+  }
+]`
+	if err := os.WriteFile(filepath.Join(dir, "profs.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatalf("seed legacy profs.json failed: %v", err)
+	}
+
+	st, err := NewProfStore(dir)
+	if err != nil {
+		t.Fatalf("NewProfStore failed: %v", err)
+	}
+	if !st.Has("dev") || !st.Has("phil") || !st.Has("ric") {
+		t.Fatalf("expected dev, phil, and ric after merge, got %+v", st.List())
+	}
+	if got := st.Get("dev"); got.Title != "Custom Dev Title" || got.Accent != "#111111" {
+		t.Fatalf("expected custom dev entry preserved, got %+v", got)
 	}
 }
 

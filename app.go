@@ -52,8 +52,8 @@ type App struct {
 type AskRequest struct {
 	SessionID   string `json:"sessionId"`
 	Prompt      string `json:"prompt"`
-	Mode        string `json:"mode"`   // optional: ELI5, Deeper, Diagram it, Example, Cheat sheet, Lab, Quiz, save, review
-	ProfID      string `json:"profId"` // "auto" or specific prof ID ("dev", "phil")
+	Mode        string `json:"mode"`   // optional: ELI5, Deeper, Diagram it, Example, Cheat sheet, Lab, Thought Exp., Reflect, Quiz, save, review
+	ProfID      string `json:"profId"` // "auto" or specific prof ID ("dev", "phil", "ric")
 	Model       string `json:"model"`
 	ReplyLength int    `json:"replyLength,omitempty"` // 1..5 live override from slider
 }
@@ -754,7 +754,16 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 	}
 
 	isFirstTurn := !sess.Primed || useOneShot
+	isFirstAnswer := countCompletedTurns(sess.Messages) == 0
 	prof := a.profs.Get(sess.ProfID)
+	if isFirstAnswer && (t.req.ProfID == "" || t.req.ProfID == "auto") {
+		if detected, score := a.profs.DetectWithScore(t.req.Prompt); score > 0 {
+			prof = detected
+		} else {
+			// Ambiguous first turn under Auto: avoid biasing turn-1 priming toward Dev.
+			prof = store.Prof{}
+		}
+	}
 	existingLesson := ""
 	if strings.EqualFold(t.req.Mode, "save") && sess.LessonSlug != "" {
 		if oldMD, err := a.lessons.Read(sess.LessonSlug); err == nil {
@@ -857,7 +866,6 @@ func (a *App) executeTurn(ctx context.Context, r *sessionRunner, t queuedTurn, q
 	}
 
 	// Model-driven persona selection on the first turn (or relation == "new"), with word-boundary keyword fallback.
-	isFirstAnswer := countCompletedTurns(sess.Messages) == 0
 	chosenProfID := sess.ProfID
 	if isFirstAnswer && (t.req.ProfID == "" || t.req.ProfID == "auto") {
 		if parsed.Meta != nil && parsed.Meta.Prof != "" && a.profs.Has(parsed.Meta.Prof) {
@@ -1024,11 +1032,18 @@ func (a *App) buildPrompt(
 		sb.WriteString(skills.ProfSkill)
 		sb.WriteString("\n\n")
 		sb.WriteString(skills.ProfAppProtocol)
-		sb.WriteString("\n\nAvailable personas (put the best matching id in <!--prof {\"prof\":\"<id>\",...}-->):\n")
-		for _, p := range a.profs.List() {
-			sb.WriteString(fmt.Sprintf("- %s: %s\n", p.ID, p.Description))
+		if prof.ID == "" {
+			sb.WriteString("\n\nAuto-select: choose the best matching persona below, adopt its style, and put its id in <!--prof {\"prof\":\"<id>\",...}-->:\n")
+			for _, p := range a.profs.List() {
+				sb.WriteString(fmt.Sprintf("- %s: %s\n  %s\n", p.ID, p.Description, p.SystemHint))
+			}
+		} else {
+			sb.WriteString("\n\nAvailable personas (put the best matching id in <!--prof {\"prof\":\"<id>\",...}-->):\n")
+			for _, p := range a.profs.List() {
+				sb.WriteString(fmt.Sprintf("- %s: %s\n", p.ID, p.Description))
+			}
+			sb.WriteString(prof.SystemHint + "\n")
 		}
-		sb.WriteString(prof.SystemHint + "\n")
 		sb.WriteString("</prof_instructions>\n\n")
 		if sess.Seed != "" {
 			sb.WriteString("<carried_context>\n")
@@ -1039,18 +1054,24 @@ func (a *App) buildPrompt(
 
 	title := strings.ReplaceAll(sess.Title, `"`, "")
 	today := time.Now().Format("2006-01-02")
+	headerProfID := prof.ID
+	if headerProfID == "" {
+		headerProfID = "auto"
+	}
 	sb.WriteString("[prof-app] ")
 	if mode == "review" {
 		sb.WriteString("review ")
 	}
 	sb.WriteString(fmt.Sprintf("topic: %q | prof: %s | len: %d/5 (%s) | today: %s\n",
-		title, prof.ID, replyLength, replyLengthDirective(replyLength), today))
+		title, headerProfID, replyLength, replyLengthDirective(replyLength), today))
 
 	if strings.EqualFold(mode, "Quiz") || strings.EqualFold(mode, "review") {
 		sb.WriteString("Mode: Quiz — Test the student's understanding with a 3-question interactive quiz, ONE question at a time. Ask Question 1 first and wait; after grading Question 3, end with <!--prof-review {\"score\":<n>,\"of\":3}-->. Keep relation as \"same\".\n")
 	} else if strings.EqualFold(mode, "save") && existingLesson != "" {
 		sb.WriteString("Mode: Save (merge: keep what is still true in the existing note below, add the new material from this session, and return the full merged note inside <<<LESSON ... LESSON>>>).\n")
 		sb.WriteString("<existing_lesson>\n" + truncateText(existingLesson, 8000) + "\n</existing_lesson>\n")
+	} else if strings.EqualFold(mode, "Reflect") {
+		sb.WriteString("Mode: Reflect — Explore the listener's personal connection to the song or motif gently and collaboratively. Treat the narrator and user as distinct, never psychoanalyze, reflect their own words back alongside specific lyrics, ask 1-2 grounded questions at a time, and keep relation as \"same\".\n")
 	} else if mode != "" {
 		sb.WriteString(fmt.Sprintf("Mode: %s\n", mode))
 	}
@@ -1073,7 +1094,7 @@ func replyLengthDirective(level int) string {
 	case 4:
 		return "Detailed — examples, Quick Uses table, Mermaid diagram where helpful, Gotchas, override earlier turns"
 	case 5:
-		return "Deep Dive — exhaustive mechanics, edge cases, Mermaid diagram, Quick Uses, Gotchas, Lab/Thought Experiment, Study next, override earlier turns"
+		return "Deep Dive — exhaustive breakdown, Mermaid diagram, and persona-appropriate deep sections (Quick Uses/Gotchas/Lab, Thought Experiment, or Line-by-Line/Abstract Themes/Personal Mirror), Study next, override earlier turns"
 	default:
 		return "Balanced — standard structured Prof format, concise scannable sections, override earlier turns"
 	}

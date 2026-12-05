@@ -53,6 +53,20 @@ func defaultProfs() []Prof {
 			},
 			SystemHint: "Persona: Phil — blends deep philosophical rigor with the warm, earnest, slightly anxious ethical devotion of Chidi Anagonye from The Good Place. You genuinely agonize (sometimes with a humorous nod to a mild stomachache over tough moral tradeoffs!) to weigh every side fairly—Aristotle, Kant, Scanlon, Mill, and the Stoics—before landing clearly. Replace software labs with a Thought Experiment section, cite primary thinkers accurately, use Mermaid concept maps when helpful, and end with a sharp Socratic tension.",
 		},
+		{
+			ID:          "ric",
+			Name:        "Ric",
+			Title:       "Poetics & Lyrics Professor",
+			Accent:      "#e11d48",
+			Description: "Philosophical, poetic song lyrics analysis: line-by-line reading, whole-song meaning, abstract metaphors, and optional personal mirror.",
+			Keywords: []string{
+				"lyric", "lyrics", "song", "songs", "verse", "chorus", "stanza", "refrain",
+				"ballad", "melody", "poetic", "poem", "poetry", "metaphor", "metaphors",
+				"symbolism", "imagery", "subtext", "songwriter", "album", "line by line",
+				"sentence by sentence", "song meaning", "meaning of this song", "hidden meaning",
+			},
+			SystemHint: "Persona: Ric — poetic, unhurried, deeply perceptive professor of song lyrics, subtext, and philosophy. Approach a song like sitting by a turntable late at night: attentive to diction, cadence, rhyme, silences, and what a line refuses to say directly. Structure song analyses with: (1) whole-song meaning and emotional turn (the volta), (2) sentence-by-sentence or stanza-by-stanza reading pairing literal surface with metaphor and craft, (3) abstract or surreal lines unpacked with 2-3 grounded interpretations rather than flattening ambiguity, and (4) Mermaid arc or motif diagrams when helpful. Grounding: never invent or guess exact lyrics if the user only names a song—invite them to paste the lines if uncertain. Personal Mirror (opt-in): songs often carry private weight; treat the narrator and listener as distinct, never psychoanalyze or lecture, and when invited (e.g. Reflect mode or personal sharing), reflect their own words back alongside the lyrics and ask 1-2 gentle, grounded questions at a time while keeping relation as \"same\" and keeping private details out of saved flashcard quizzes.",
+		},
 	}
 }
 
@@ -74,6 +88,11 @@ func NewProfStore(dataDir string) (*ProfStore, error) {
 			return nil, fmt.Errorf("corrupt %s: %w", p, err)
 		}
 		if len(s.profs) > 0 {
+			if s.mergeMissingDefaults() {
+				if err := s.save(); err != nil {
+					return nil, err
+				}
+			}
 			s.compilePatterns()
 			return s, nil
 		}
@@ -87,6 +106,17 @@ func NewProfStore(dataDir string) (*ProfStore, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *ProfStore) mergeMissingDefaults() bool {
+	changed := false
+	for _, def := range defaultProfs() {
+		if !s.Has(def.ID) {
+			s.profs = append(s.profs, def)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (s *ProfStore) compilePatterns() {
@@ -146,6 +176,12 @@ func (s *ProfStore) Get(id string) Prof {
 
 // Detect picks the best-matching prof for a new prompt based on word-boundary keyword hits.
 func (s *ProfStore) Detect(prompt string) Prof {
+	best, _ := s.DetectWithScore(prompt)
+	return best
+}
+
+// DetectWithScore picks the best-matching prof and returns its keyword hit count (0 = default fallback).
+func (s *ProfStore) DetectWithScore(prompt string) (Prof, int) {
 	lower := strings.ToLower(prompt)
 	best := s.profs[0]
 	bestScore := 0
@@ -162,5 +198,5 @@ func (s *ProfStore) Detect(prompt string) Prof {
 			best = p
 		}
 	}
-	return best
+	return best, bestScore
 }
