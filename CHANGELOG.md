@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- **Multi-ACP Agent Registry (`~/.prof-app/agents.json`)**: Added `AgentStore` seeding `Antigravity` (`agy acp --sandbox`), `Claude Code (ACP)` (`claude-code-acp` / `claude-agent-acp`), `GitHub Copilot` (`copilot --acp`), and `Gemini CLI` (`gemini --acp --sandbox`), plus `Reload()` support for user-defined custom ACP CLIs.
+- **Agent & Model Settings UI**: Added **Active ACP Agent** selector (with `PATH` availability indicator), **Edit agents.json** shortcut, per-agent model memory (`agentModels`), conditional reasoning effort state, and live `Agent · ACP` status in the Composer.
+- **Generic ACP Model Discovery**: Added `ACP.ListModels`, `ListModelsFromCommand`, and `ParseModelListOutput` supporting `agy models` (`id\tName`), `gemini --list-models` (`id (Name)`), and ACP `session/new` `availableModels`.
+
+### Changed
+- **Safe Engine Hot-Swap & Session Portability**: Replaced concrete `*ai.AgyOneShot` coupling in `App` with refcounted `managedEngine` swapping (`acquireEngine`, `releaseEngine`, `swapEngine`) so changing agents swaps cleanly without killing in-flight turns, and `ensureThreadForAgent` seeds a fresh thread via `buildDigestSeed` when a session switches agents.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
@@ -60,7 +70,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Quiz Mode & Lesson Notes**: 1-question-at-a-time 3-question interactive session quizzes with score badges, Mermaid diagrams with zoom modal, Correction corner cards, and Markdown lesson export with `INDEX.md`.
 - **Stop Generation & Agent-Agnostic Docs**: Cancel active AI responses (`StopAsk`), plus `README.md`, `SPEC.md`, `AGENTS.md`, `.github/copilot-instructions.md`, and bundled `skills/prof/`.
 
-[Unreleased]: https://github.com/astric-0/prof/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/astric-0/prof/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/astric-0/prof/releases/tag/v0.5.0
 [0.4.0]: https://github.com/astric-0/prof/releases/tag/v0.4.0
 [0.3.0]: https://github.com/astric-0/prof/releases/tag/v0.3.0
 [0.2.0]: https://github.com/astric-0/prof/releases/tag/v0.2.0
