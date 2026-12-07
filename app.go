@@ -42,6 +42,8 @@ type App struct {
 	hwndOnce sync.Mutex
 	hwnd     uintptr
 
+	hotkeyMgr *window.HotkeyManager
+
 	runnersMu sync.Mutex
 	runners   map[string]*sessionRunner
 
@@ -167,6 +169,8 @@ func (a *App) startup(ctx context.Context) {
 	if cur.ActiveOpacity < 0.995 {
 		a.SetWindowOpacity(cur.ActiveOpacity)
 	}
+	a.hotkeyMgr = window.NewHotkeyManager(a.ShowAndFocus)
+	go a.applyHotkeys(cur.Hotkey, cur.LaunchHotkey)
 	a.logger.Logf("app startup cwd=%s lessonsDir=%s", a.cwd, cur.LessonsDir)
 
 	// Start the long-lived ACP engine asynchronously so window opens instantly.
@@ -183,6 +187,9 @@ func (a *App) startup(ctx context.Context) {
 
 func (a *App) shutdown(ctx context.Context) {
 	a.logger.Logf("app shutdown")
+	if a.hotkeyMgr != nil {
+		a.hotkeyMgr.Close()
+	}
 	a.runnersMu.Lock()
 	for _, r := range a.runners {
 		r.stop()
@@ -205,13 +212,42 @@ func (a *App) shutdown(ctx context.Context) {
 	}
 }
 
-// ShowAndFocus brings the window forward (used by SingleInstanceLock).
+// ShowAndFocus brings the window forward (used by SingleInstanceLock and global hotkey).
 func (a *App) ShowAndFocus() {
 	if a.ctx != nil {
 		runtime.WindowUnminimise(a.ctx)
 		runtime.WindowShow(a.ctx)
+		runtime.EventsEmit(a.ctx, "prof:focus")
+	}
+	if a.settings != nil {
+		a.SetWindowOpacity(a.settings.Get().ActiveOpacity)
 	}
 	window.FocusWindow(a.resolveHWND())
+}
+
+func (a *App) applyHotkeys(focusSpec, launchSpec string) window.HotkeyStatus {
+	if _, err := window.SyncLaunchShortcut(launchSpec); err != nil && a.logger != nil {
+		a.logger.Logf("cold-launch shortcut sync warning: %v", err)
+	}
+	if a.hotkeyMgr == nil {
+		return window.HotkeyStatus{Hotkey: focusSpec, Mode: "disabled"}
+	}
+	st := a.hotkeyMgr.Set(focusSpec, false)
+	if a.logger != nil {
+		a.logger.Logf("hotkey status focus=%q launch=%q active=%v mode=%s err=%q", st.Hotkey, launchSpec, st.Active, st.Mode, st.Error)
+	}
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "prof:hotkey-status", st)
+	}
+	return st
+}
+
+// GetHotkeyStatus returns the current global hotkey registration status.
+func (a *App) GetHotkeyStatus() window.HotkeyStatus {
+	if a.hotkeyMgr == nil {
+		return window.HotkeyStatus{Mode: "disabled"}
+	}
+	return a.hotkeyMgr.Status()
 }
 
 func buildACPConfig(ag store.Agent) ai.ACPConfig {
@@ -430,6 +466,22 @@ func (a *App) SaveSettings(s store.Settings) error {
 	prev := a.settings.Get()
 	// Defense in depth: only PickLessonsDir (native OS dialog) may change LessonsDir.
 	s.LessonsDir = prev.LessonsDir
+	if _, _, canon, err := window.ParseHotkey(s.Hotkey); err != nil {
+		return err
+	} else {
+		s.Hotkey = canon
+	}
+	if _, _, canonLaunch, err := window.ParseHotkey(s.LaunchHotkey); err != nil {
+		return err
+	} else {
+		if strings.Contains(strings.ToLower(canonLaunch), "win+") {
+			return fmt.Errorf("cold-launch hotkey cannot use the Win key (use Ctrl, Shift, or Alt)")
+		}
+		s.LaunchHotkey = canonLaunch
+	}
+	if s.Hotkey != "" && strings.EqualFold(s.Hotkey, s.LaunchHotkey) {
+		return fmt.Errorf("focus hotkey and cold-launch hotkey must be different")
+	}
 	if a.agents != nil {
 		_ = a.agents.Reload()
 		if s.Agent == "" {
@@ -448,6 +500,9 @@ func (a *App) SaveSettings(s store.Settings) error {
 	}
 	if !s.GhostMode {
 		a.SetWindowOpacity(s.ActiveOpacity)
+	}
+	if prev.Hotkey != s.Hotkey || prev.LaunchHotkey != s.LaunchHotkey {
+		a.applyHotkeys(s.Hotkey, s.LaunchHotkey)
 	}
 	if a.agents != nil && !strings.EqualFold(prev.Agent, s.Agent) {
 		if ag, ok := a.agents.Get(s.Agent); ok {

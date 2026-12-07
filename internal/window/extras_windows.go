@@ -3,21 +3,26 @@
 package window
 
 import (
+	"runtime"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
 )
 
 var (
-	procMessageBoxW      = user32.NewProc("MessageBoxW")
-	procShowWindow       = user32.NewProc("ShowWindow")
-	procSetForeground    = user32.NewProc("SetForegroundWindow")
-	procOpenClipboard    = user32.NewProc("OpenClipboard")
-	procCloseClipboard   = user32.NewProc("CloseClipboard")
-	procGetClipboardData = user32.NewProc("GetClipboardData")
-	kernel32             = syscall.NewLazyDLL("kernel32.dll")
-	procGlobalLock       = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
+	procMessageBoxW         = user32.NewProc("MessageBoxW")
+	procShowWindow          = user32.NewProc("ShowWindow")
+	procIsIconic            = user32.NewProc("IsIconic")
+	procSetForeground       = user32.NewProc("SetForegroundWindow")
+	procBringWindowToTop    = user32.NewProc("BringWindowToTop")
+	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
+	procAttachThreadInput   = user32.NewProc("AttachThreadInput")
+	procOpenClipboard       = user32.NewProc("OpenClipboard")
+	procCloseClipboard      = user32.NewProc("CloseClipboard")
+	procGetClipboardData    = user32.NewProc("GetClipboardData")
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	procGlobalLock          = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
 )
 
 const (
@@ -33,12 +38,36 @@ func ShowErrorDialog(title, message string) {
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), mbIconError)
 }
 
-// FocusWindow restores and brings hwnd to the foreground.
+// FocusWindow restores (if minimized) and brings hwnd to the foreground without taskbar flashing.
 func FocusWindow(hwnd uintptr) {
 	if hwnd == 0 {
 		return
 	}
-	procShowWindow.Call(hwnd, swRestore)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	curTID, _, _ := procGetCurrentThreadId.Call()
+	fgHwnd, _, _ := procGetForegroundWindow.Call()
+	var fgTID uintptr
+	if fgHwnd != 0 && fgHwnd != hwnd {
+		fgTID, _, _ = procGetWindowThreadProcessId.Call(fgHwnd, 0)
+	}
+	hwndTID, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
+
+	if fgTID != 0 && fgTID != curTID {
+		procAttachThreadInput.Call(curTID, fgTID, 1)
+		defer procAttachThreadInput.Call(curTID, fgTID, 0)
+	}
+	if hwndTID != 0 && hwndTID != curTID && hwndTID != fgTID {
+		procAttachThreadInput.Call(curTID, hwndTID, 1)
+		defer procAttachThreadInput.Call(curTID, hwndTID, 0)
+	}
+
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	}
+	procBringWindowToTop.Call(hwnd)
 	procSetForeground.Call(hwnd)
 }
 

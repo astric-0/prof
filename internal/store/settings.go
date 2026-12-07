@@ -27,6 +27,8 @@ type Settings struct {
 	DockSide          string  `json:"dockSide"`          // "right" | "left"
 	FontScale         float64 `json:"fontScale"`         // text size multiplier (0.85 / 1.0 / 1.15)
 	ReplyLength       int     `json:"replyLength"`       // 1=Terse .. 5=Deep Dive
+	Hotkey            string  `json:"hotkey"`            // instant in-app focus/un-fade hotkey (default "Shift+Alt+P")
+	LaunchHotkey      string  `json:"launchHotkey"`      // Start Menu .lnk cold-launch hotkey (default "Ctrl+Alt+P")
 }
 
 func defaultLessonsDir() string {
@@ -60,6 +62,8 @@ func DefaultSettings() Settings {
 		DockSide:          "right",
 		FontScale:         1.0,
 		ReplyLength:       3,
+		Hotkey:            "Shift+Alt+P",
+		LaunchHotkey:      "Ctrl+Alt+P",
 	}
 }
 
@@ -125,6 +129,18 @@ func NewSettingsStore(dataDir string) (*SettingsStore, error) {
 	}
 	if s.current.ReplyLength < 1 || s.current.ReplyLength > 5 {
 		s.current.ReplyLength = d.ReplyLength
+	}
+	if s.current.Hotkey == "" || s.current.LaunchHotkey == "" {
+		// Preserve explicit "" only if user cleared it; on fresh/legacy config, back-fill defaults.
+		var raw map[string]json.RawMessage
+		if len(data) == 0 || json.Unmarshal(data, &raw) == nil {
+			if s.current.Hotkey == "" && (len(data) == 0 || raw["hotkey"] == nil) {
+				s.current.Hotkey = d.Hotkey
+			}
+			if s.current.LaunchHotkey == "" && (len(data) == 0 || raw["launchHotkey"] == nil) {
+				s.current.LaunchHotkey = d.LaunchHotkey
+			}
+		}
 	}
 
 	return s, nil

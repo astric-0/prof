@@ -22,6 +22,10 @@ export function DockWindow(arg1) {
   return window['go']['main']['App']['DockWindow'](arg1);
 }
 
+export function GetHotkeyStatus() {
+  return window['go']['main']['App']['GetHotkeyStatus']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }

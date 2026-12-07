@@ -50,6 +50,8 @@ export const api = {
   closeWindow: (): Promise<void> => getApp().CloseWindow(),
   getSettings: (): Promise<Settings> => getApp().GetSettings(),
   saveSettings: (s: Settings): Promise<void> => getApp().SaveSettings(s),
+  getHotkeyStatus: (): Promise<{ hotkey: string; active: boolean; mode: string; error?: string }> =>
+    getApp().GetHotkeyStatus(),
   ask: (req: AskRequest): Promise<AskAck> => getApp().Ask(req),
   side: (sessionId: string, prompt: string): Promise<AskAck> =>
     getApp().Side(sessionId, prompt),

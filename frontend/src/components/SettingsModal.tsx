@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
+import { api } from '../api';
+import { EventsOn } from '../../wailsjs/runtime/runtime';
 import type { AgentInfo, ModelInfo, Prof, Settings, ThemeMode } from '../types';
 import {
   Bot,
+  Command,
   Cpu,
   Eye,
   FolderOpen,
@@ -78,6 +81,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [customModel, setCustomModel] = useState(
     models.some((m) => m.id === settings.model) ? '' : settings.model,
   );
+  const [recordingField, setRecordingField] = useState<'hotkey' | 'launchHotkey' | null>(null);
+  const [hotkeyHint, setHotkeyHint] = useState('');
+  const [hotkeyStatus, setHotkeyStatus] = useState<{
+    hotkey: string;
+    active: boolean;
+    mode: string;
+    error?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    api.getHotkeyStatus().then(setHotkeyStatus).catch(() => {});
+    const off = EventsOn('prof:hotkey-status', (st: any) => {
+      if (st) setHotkeyStatus(st);
+    });
+    return () => off();
+  }, []);
 
   useEffect(() => {
     setCustomModel(models.some((m) => m.id === settings.model) ? '' : settings.model);
@@ -87,6 +106,72 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const patch = (partial: Partial<Settings>) => {
     onChange({ ...settings, ...partial });
+  };
+
+  const handleHotkeyKeyDown = (
+    field: 'hotkey' | 'launchHotkey',
+    e: React.KeyboardEvent<HTMLButtonElement>,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      setRecordingField(null);
+      setHotkeyHint('');
+      return;
+    }
+
+    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
+      return;
+    }
+
+    const mods: string[] = [];
+    if (e.ctrlKey) mods.push('Ctrl');
+    if (e.shiftKey) mods.push('Shift');
+    if (e.altKey) mods.push('Alt');
+    if (e.metaKey) mods.push('Win');
+
+    if (mods.length === 0) {
+      setHotkeyHint('Include at least one modifier (Ctrl, Shift, Alt, or Win).');
+      return;
+    }
+    if (field === 'launchHotkey' && e.metaKey) {
+      setHotkeyHint('Cold-launch Start Menu shortcut cannot use the Win key.');
+      return;
+    }
+
+    let mainKey = '';
+    if (/^Key[A-Z]$/.test(e.code)) {
+      mainKey = e.code.slice(3);
+    } else if (/^Digit[0-9]$/.test(e.code)) {
+      mainKey = e.code.slice(5);
+    } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key.toUpperCase())) {
+      mainKey = e.key.toUpperCase();
+    } else if (e.code === 'Space' || e.key === ' ') {
+      mainKey = 'Space';
+    } else if (e.key.startsWith('Arrow')) {
+      mainKey = e.key.slice(5);
+    } else if (['Tab', 'Enter', 'Backspace', 'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+      mainKey = e.key;
+    } else if (e.key.length === 1 && /^[a-z0-9`\-=[\]\\;',./]$/i.test(e.key)) {
+      mainKey = e.key.toUpperCase();
+    }
+
+    if (!mainKey) {
+      setHotkeyHint(`Unsupported key "${e.key}". Try A–Z, 0–9, F1–F24, or Space.`);
+      return;
+    }
+
+    const combo = [...mods, mainKey].join('+');
+    const other = field === 'hotkey' ? settings.launchHotkey : settings.hotkey;
+    if (other && combo.toLowerCase() === other.toLowerCase()) {
+      setHotkeyHint('Focus hotkey and Cold-launch hotkey must be different.');
+      return;
+    }
+
+    setHotkeyHint('');
+    setRecordingField(null);
+    patch({ [field]: combo });
   };
 
   const handleAgentChange = (nextAgentId: string) => {
@@ -250,6 +335,152 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               checked={settings.alwaysOnTop}
               onToggle={(v) => patch({ alwaysOnTop: v })}
             />
+
+            <div className="pt-1.5 border-t space-y-2.5" style={{ borderColor: 'var(--border-main)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium flex items-center gap-1.5">
+                    <Command size={12} /> Focus &amp; Un-fade Hotkey
+                  </div>
+                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Instant focus &amp; un-fade when Prof is open (default: Shift+Alt+P)
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHotkeyHint('');
+                      setRecordingField((v) => (v === 'hotkey' ? null : 'hotkey'));
+                    }}
+                    onBlur={() => setRecordingField((v) => (v === 'hotkey' ? null : v))}
+                    onKeyDown={
+                      recordingField === 'hotkey'
+                        ? (e) => handleHotkeyKeyDown('hotkey', e)
+                        : undefined
+                    }
+                    className="px-2.5 py-1 rounded text-[11px] font-mono border min-w-[118px] text-center transition"
+                    style={{
+                      background: recordingField === 'hotkey' ? 'var(--accent)' : 'var(--bg-muted)',
+                      color: recordingField === 'hotkey' ? '#ffffff' : 'var(--text-main)',
+                      borderColor: recordingField === 'hotkey' ? 'var(--accent)' : 'var(--border-main)',
+                    }}
+                    title="Click and press your desired key combination"
+                  >
+                    {recordingField === 'hotkey' ? 'Press keys…' : settings.hotkey || 'Disabled'}
+                  </button>
+                  {settings.hotkey !== 'Shift+Alt+P' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecordingField(null);
+                        setHotkeyHint('');
+                        patch({ hotkey: 'Shift+Alt+P' });
+                      }}
+                      className="px-2 py-1 rounded text-[10px] border"
+                      style={{ borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
+                      title="Reset to Shift+Alt+P"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  {settings.hotkey && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecordingField(null);
+                        setHotkeyHint('');
+                        patch({ hotkey: '' });
+                      }}
+                      className="px-2 py-1 rounded text-[10px] border"
+                      style={{ borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
+                      title="Disable focus hotkey"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium flex items-center gap-1.5">
+                    <Command size={12} /> Cold-Launch Hotkey
+                  </div>
+                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Launches Prof via Start Menu shortcut when closed (default: Ctrl+Alt+P)
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHotkeyHint('');
+                      setRecordingField((v) => (v === 'launchHotkey' ? null : 'launchHotkey'));
+                    }}
+                    onBlur={() => setRecordingField((v) => (v === 'launchHotkey' ? null : v))}
+                    onKeyDown={
+                      recordingField === 'launchHotkey'
+                        ? (e) => handleHotkeyKeyDown('launchHotkey', e)
+                        : undefined
+                    }
+                    className="px-2.5 py-1 rounded text-[11px] font-mono border min-w-[118px] text-center transition"
+                    style={{
+                      background: recordingField === 'launchHotkey' ? 'var(--accent)' : 'var(--bg-muted)',
+                      color: recordingField === 'launchHotkey' ? '#ffffff' : 'var(--text-main)',
+                      borderColor: recordingField === 'launchHotkey' ? 'var(--accent)' : 'var(--border-main)',
+                    }}
+                    title="Click and press your desired key combination (Ctrl/Shift/Alt + key)"
+                  >
+                    {recordingField === 'launchHotkey'
+                      ? 'Press keys…'
+                      : settings.launchHotkey || 'Disabled'}
+                  </button>
+                  {settings.launchHotkey !== 'Ctrl+Alt+P' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecordingField(null);
+                        setHotkeyHint('');
+                        patch({ launchHotkey: 'Ctrl+Alt+P' });
+                      }}
+                      className="px-2 py-1 rounded text-[10px] border"
+                      style={{ borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
+                      title="Reset to Ctrl+Alt+P"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  {settings.launchHotkey && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecordingField(null);
+                        setHotkeyHint('');
+                        patch({ launchHotkey: '' });
+                      }}
+                      className="px-2 py-1 rounded text-[10px] border"
+                      style={{ borderColor: 'var(--border-main)', color: 'var(--text-muted)' }}
+                      title="Disable cold-launch hotkey"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {hotkeyHint && (
+                <div className="text-[10px] text-amber-400">{hotkeyHint}</div>
+              )}
+              {hotkeyStatus?.mode === 'error' && hotkeyStatus.error && (
+                <div className="text-[10px] text-rose-400">{hotkeyStatus.error}</div>
+              )}
+              {hotkeyStatus?.active && (
+                <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  Focus hotkey active ({hotkeyStatus.hotkey}) — instant focus &amp; un-fade when running.
+                </div>
+              )}
+            </div>
 
             <div className="space-y-1 pt-1">
               <div className="flex justify-between text-[11px]">
