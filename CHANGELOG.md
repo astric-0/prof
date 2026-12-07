@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+### Added
+- **Global Focus & Cold-Launch Hotkeys (`PROF-9`, `#11`)**: Added configurable **Focus & Un-fade Hotkey** (default `Shift+Alt+P`) via Win32 `RegisterHotKey` for instant focus & Ghost Mode un-fade while Prof is open, and **Cold-Launch Hotkey** (default `Ctrl+Alt+P`) synced to the Windows Start Menu shortcut (`Prof.lnk`).
+- **Hotkey Recorder UI**: Added click-to-record hotkey controls with `Reset`, `Clear`, collision/modifier validation, and live registration status in Settings.
+
+### Fixed
+- **Foreground Focus Without Taskbar Flashing**: Updated `FocusWindow` in `internal/window/extras_windows.go` to check `IsIconic` before `SW_RESTORE` and attach to the foreground window's input thread (`AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow`).
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
