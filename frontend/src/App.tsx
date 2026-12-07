@@ -62,6 +62,8 @@ const DEFAULT_SETTINGS: Settings = {
   dockSide: 'right',
   fontScale: 1.0,
   replyLength: 3,
+  hotkey: 'Shift+Alt+P',
+  launchHotkey: 'Ctrl+Alt+P',
 };
 
 const THEME_ORDER: ThemeMode[] = ['light', 'dark', 'black'];
@@ -261,9 +263,11 @@ export function App() {
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
+    const offFocus = EventsOn('prof:focus', onFocus);
     return () => {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
+      offFocus();
     };
   }, [restoreVisibleOpacity, scheduleFadeIfInactive]);
 

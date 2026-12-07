@@ -89,6 +89,8 @@ export interface Settings {
   dockSide: 'left' | 'right';
   fontScale: number;
   replyLength: number;
+  hotkey: string;
+  launchHotkey: string;
 }
 
 export interface ModelInfo {

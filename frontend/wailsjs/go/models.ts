@@ -439,6 +439,8 @@ export namespace store {
 	    dockSide: string;
 	    fontScale: number;
 	    replyLength: number;
+	    hotkey: string;
+	    launchHotkey: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -463,6 +465,31 @@ export namespace store {
 	        this.dockSide = source["dockSide"];
 	        this.fontScale = source["fontScale"];
 	        this.replyLength = source["replyLength"];
+	        this.hotkey = source["hotkey"];
+	        this.launchHotkey = source["launchHotkey"];
+	    }
+	}
+
+}
+
+export namespace window {
+	
+	export class HotkeyStatus {
+	    hotkey: string;
+	    active: boolean;
+	    mode: string;
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HotkeyStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hotkey = source["hotkey"];
+	        this.active = source["active"];
+	        this.mode = source["mode"];
+	        this.error = source["error"];
 	    }
 	}
 
